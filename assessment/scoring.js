@@ -5,8 +5,10 @@ const tips=fr?["Définissez quelques indicateurs de performance et examinez-les 
 const results=document.getElementById("results");
 form.addEventListener("change",()=>{results.hidden=true;});
 form.addEventListener("submit",event=>{event.preventDefault();const known=tips.map((_,i)=>({v:document.getElementById("q"+i).value,i})).filter(x=>["0","1","2","3","4"].includes(x.v));const score=known.length>=6?Math.round(known.reduce((s,x)=>s+Number(x.v),0)/(known.length*4)*100):null;
-document.getElementById("score").textContent=score===null?(fr?"Informations insuffisantes : au moins six réponses évaluables sont nécessaires.":"Insufficient information: at least six assessable answers are required."):(fr?"Score préliminaire : ":"Preliminary score: ")+score+"/100";
-document.getElementById("coverage").textContent=(fr?"Couverture : ":"Assessment coverage: ")+(known.length*10)+"% ("+known.length+"/10). "+(known.length<10?(fr?"Résultat partiel : certaines pratiques restent non évaluées.":"Partial result: some practices remain unassessed."):"");
+document.getElementById("score").textContent=score===null?(fr?"Informations insuffisantes : au moins six réponses évaluables sont nécessaires.":"Insufficient information: at least six assessable answers are required."):score+"/100";
+document.getElementById("coverage").textContent=(known.length*10)+"% ("+known.length+"/10)";
+const warning=document.getElementById("coverage-warning");warning.hidden=known.length===10;warning.textContent=fr?"Résultat partiel : certaines pratiques restent non évaluées.":"Partial result: some practices remain unassessed.";
+document.getElementById("report-date").textContent=new Intl.DateTimeFormat(fr?"fr-FR":"en-US",{dateStyle:"long"}).format(new Date());
 const low=known.filter(x=>Number(x.v)<3).sort((a,b)=>Number(a.v)-Number(b.v)).slice(0,3);
 const priority=document.getElementById("priority");
 priority.replaceChildren();
