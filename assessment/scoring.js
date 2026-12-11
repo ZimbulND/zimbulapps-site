@@ -6,6 +6,6 @@ const results=document.getElementById("results");
 form.addEventListener("change",()=>{results.hidden=true;});
 form.addEventListener("submit",event=>{event.preventDefault();const known=tips.map((_,i)=>({v:document.getElementById("q"+i).value,i})).filter(x=>["0","1","2","3","4"].includes(x.v));const score=known.length>=6?Math.round(known.reduce((s,x)=>s+Number(x.v),0)/(known.length*4)*100):null;
 document.getElementById("score").textContent=score===null?(fr?"Informations insuffisantes : au moins six réponses évaluables sont nécessaires.":"Insufficient information: at least six assessable answers are required."):(fr?"Score préliminaire : ":"Preliminary score: ")+score+"/100";
-document.getElementById("coverage").textContent=fr?"Couverture : "+known.length+" questions sur 10.":"Coverage: "+known.length+" of 10 questions.";
+document.getElementById("coverage").textContent=(fr?"Couverture : ":"Assessment coverage: ")+(known.length*10)+"% ("+known.length+"/10). "+(known.length<10?(fr?"Résultat partiel : certaines pratiques restent non évaluées.":"Partial result: some practices remain unassessed."):"");
 const low=known.filter(x=>Number(x.v)<3).sort((a,b)=>Number(a.v)-Number(b.v)).slice(0,3);
 document.getElementById("priority").textContent=low.length?(fr?"Priorités possibles : ":"Potential priorities: ")+low.map(x=>tips[x.i]).join(" "):(fr?"Vérifiez les éléments disponibles et clarifiez les réponses incertaines avant de conclure.":"Review evidence and clarify unknown answers before drawing conclusions.");results.hidden=false;results.focus();});
