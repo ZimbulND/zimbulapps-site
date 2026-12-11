@@ -343,9 +343,16 @@ export function resolveSmtpConfig(env = process.env) {
 
 export function resolvePolicyConfig(env = process.env) {
   const rawMode = env?.AUTO_REPLY_MODE;
-  const mode = rawMode === undefined || rawMode === "" ? "production" : String(rawMode).trim();
+  // Default to fail-closed controlled-test mode so previews cannot accidentally send broadly.
+  const mode = rawMode === undefined || rawMode === "" ? "controlled-test" : String(rawMode).trim();
   if (!ALLOWED_MODES.includes(mode)) {
     return { ok: false, reason: "policy-mode-invalid" };
+  }
+
+  // Prevent Deploy Previews, branch deploys, local dev, or unset contexts from entering production mode.
+  const deployContext = typeof env?.CONTEXT === "string" ? env.CONTEXT.trim() : "";
+  if (mode === "production" && deployContext !== "production") {
+    return { ok: false, reason: "production-mode-requires-production-context" };
   }
 
   const dedupeWindowMs = parsePositiveInt(
@@ -402,16 +409,10 @@ export function resolvePolicyConfig(env = process.env) {
     return { ok: false, reason: "policy-config-invalid" };
   }
 
+  // Inline automatic deletion is hard-disabled because @netlify/blobs delete(key) lacks atomic ETag conditions.
   const cleanupOnEventRaw = env?.AUTO_REPLY_CLEANUP_ON_EVENT;
-  let cleanupOnEvent = true;
-  if (cleanupOnEventRaw === "false") {
-    cleanupOnEvent = false;
-  } else if (
-    cleanupOnEventRaw !== undefined &&
-    cleanupOnEventRaw !== "" &&
-    cleanupOnEventRaw !== "true"
-  ) {
-    return { ok: false, reason: "policy-config-invalid" };
+  if (cleanupOnEventRaw !== undefined && cleanupOnEventRaw !== "" && cleanupOnEventRaw !== "false") {
+    return { ok: false, reason: "inline-cleanup-disabled" };
   }
 
   const blockedDomains = typeof env?.AUTO_REPLY_BLOCKED_DOMAINS === "string"
@@ -459,7 +460,7 @@ export function resolvePolicyConfig(env = process.env) {
       recipientWindowLimit,
       globalHourlyLimit,
       retentionGraceMs,
-      cleanupOnEvent,
+      cleanupOnEvent: false,
       cleanupMaxScan,
       cleanupMaxDeletes,
       blockedDomains,
@@ -635,25 +636,53 @@ export function isRecordSafeToDelete(key, data, nowMs, policy) {
   return false;
 }
 
+// Explicit operator maintenance utility only — NEVER invoked inline during formSubmitted.
+// Because @netlify/blobs delete(key) lacks an atomic ETag condition, physical deletion requires
+// explicit operator approval during a quiesced window (AUTO_REPLY_ENABLED=false).
 export async function cleanupExpiredRecords(
   store,
-  { nowMs, policy, maxScan = policy.cleanupMaxScan, maxDeletes = policy.cleanupMaxDeletes } = {},
+  {
+    nowMs,
+    policy,
+    operatorApprovedQuiesced = false,
+    allowMutableKeyDeletion = false,
+    maxScan = policy?.cleanupMaxScan ?? DEFAULTS.cleanupMaxScan,
+    maxDeletes = policy?.cleanupMaxDeletes ?? DEFAULTS.cleanupMaxDeletes,
+  } = {},
 ) {
+  if (operatorApprovedQuiesced !== true) {
+    return {
+      ok: false,
+      reason: "operator-quiescence-approval-required",
+      scanned: 0,
+      deleted: 0,
+      skippedActive: 0,
+      errors: 0,
+    };
+  }
   if (
     !store ||
     typeof store.list !== "function" ||
     typeof store.getWithMetadata !== "function" ||
     typeof store.delete !== "function"
   ) {
-    return { ok: false, reason: "cleanup-unsupported", scanned: 0, deleted: 0, skippedActive: 0 };
+    return {
+      ok: false,
+      reason: "cleanup-unsupported",
+      scanned: 0,
+      deleted: 0,
+      skippedActive: 0,
+      errors: 0,
+    };
   }
 
+  const prefixes = allowMutableKeyDeletion === true ? CLEANUP_PREFIXES : ["global/"];
   let scanned = 0;
   let deleted = 0;
   let skippedActive = 0;
   let errors = 0;
 
-  for (const prefix of CLEANUP_PREFIXES) {
+  for (const prefix of prefixes) {
     if (scanned >= maxScan || deleted >= maxDeletes) break;
     let listed;
     try {
@@ -1025,24 +1054,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     finalResult = { outcome: "delivery-failed", reason: errorCode, mode: policy.mode };
   }
 
-  // Best-effort bounded cleanup runs AFTER active guards and delivery; never fails the handler.
-  if (policy.cleanupOnEvent && typeof store.list === "function" && typeof store.delete === "function") {
-    try {
-      const cleanup = await cleanupExpiredRecords(store, { nowMs, policy });
-      if (cleanup.deleted > 0 || cleanup.errors > 0) {
-        emit({
-          outcome: "cleanup",
-          mode: policy.mode,
-          scanned: cleanup.scanned,
-          deleted: cleanup.deleted,
-          skippedActive: cleanup.skippedActive,
-          errors: cleanup.errors,
-        });
-      }
-    } catch {
-      // Never propagate cleanup errors or affect submission preservation.
-    }
-  }
-
+  // Inline automatic deletion is intentionally absent: @netlify/blobs delete(key) is non-conditional.
+  // Records expire logically; physical deletion requires the documented quiesced operator procedure.
   return finalResult;
 }
