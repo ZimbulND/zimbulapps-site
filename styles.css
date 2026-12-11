@@ -37,3 +37,16 @@ body:has(.capability-visual) .hero{min-height:0;padding:56px 0 52px}body:has(.ca
 /* Keep credential headings and descriptions aligned across columns. */
 .credibility-grid{align-items:start}.credibility-grid div{grid-template-rows:auto auto;align-content:start;gap:8px}.credibility-grid strong{line-height:1.3}.credibility-grid span{line-height:1.5}
 @media(min-width:901px){.credibility-grid div{grid-template-rows:minmax(2.6em,auto) auto}.credibility-grid strong{align-self:start}}
+
+/* Services page card visual refinement: soft mint 2nd card + tighter responsive description-to-price spacing */
+.product-card-mint{background:#D9EADF;color:#102A2A;border-color:#B4CEBF}
+.product-card-mint h3,.product-card-mint strong{color:#102A2A}
+.product-card-mint p{color:#24403D}
+.product-card-mint a{color:#102A2A;text-decoration:underline;text-underline-offset:3px}
+.product-card-mint a:hover,.product-card-mint a:focus-visible{color:#0A1D1D}
+.services-grid{align-items:stretch}
+.services-grid .product-card{min-height:340px;gap:24px}
+.services-grid .product-card>div:first-child p+p{margin-top:12px}
+.services-grid .product-card>div:last-child p{margin-top:4px}
+@media(max-width:900px){.services-grid .product-card{min-height:320px;gap:20px}}
+@media(max-width:650px){.services-grid .product-card{min-height:auto;gap:18px}}
