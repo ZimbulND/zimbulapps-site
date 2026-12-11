@@ -11,5 +11,11 @@ export function createNetlifyBlobStore(storeName = DEFAULT_STORE_NAME) {
     async setJSON(key, value, options = {}) {
       return store.setJSON(key, value, options);
     },
+    async list(options = {}) {
+      return store.list(options);
+    },
+    async delete(key) {
+      return store.delete(key);
+    },
   };
 }

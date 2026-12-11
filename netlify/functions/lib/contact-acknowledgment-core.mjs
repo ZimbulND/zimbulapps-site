@@ -5,17 +5,25 @@ export const ALLOWED_FORMS = Object.freeze({
   "contact-fr": "fr",
 });
 
+export const ALLOWED_MODES = Object.freeze(["production", "controlled-test"]);
+
 export const DEFAULTS = Object.freeze({
   dedupeWindowMs: 24 * 60 * 60 * 1000, // 24 hours
   recipientCooldownMs: 24 * 60 * 60 * 1000, // 24 hours
   recipientWindowMs: 7 * 24 * 60 * 60 * 1000, // 7 days
   recipientWindowLimit: 2,
   globalHourlyLimit: 30,
+  retentionGraceMs: 60 * 60 * 1000, // 1 hour post-window safety grace before cleanup
+  cleanupMaxScan: 20,
+  cleanupMaxDeletes: 10,
+  maxTestRecipients: 10,
   casMaxAttempts: 5,
   smtpConnectionTimeoutMs: 10_000,
   smtpGreetingTimeoutMs: 10_000,
   smtpSocketTimeoutMs: 15_000,
 });
+
+const CLEANUP_PREFIXES = Object.freeze(["sub-id/", "sub-fp/", "rcpt/", "global/"]);
 
 const BLOCKED_LOCAL_PARTS = new Set([
   "noreply",
@@ -55,6 +63,7 @@ const DISALLOWED_EMAIL_CHARS_RE = /[\s,;<>()[\]\\"]/;
 const LOCAL_PART_RE = /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i;
 const DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const TLD_RE = /^[a-z]{2,63}$/i;
+const GLOBAL_HOUR_KEY_RE = /^global\/(\d{4}-\d{2}-\d{2}T\d{2})$/;
 
 export const TEMPLATES = Object.freeze({
   en: Object.freeze({
@@ -242,12 +251,16 @@ export function resolveSmtpConfig(env = process.env) {
   }
   const effectiveSecure = secure ?? port === 465;
 
+  // Encrypted SMTP transport is mandatory: reject any attempt to disable TLS.
   const requireTlsRaw = env?.SMTP_REQUIRE_TLS;
-  let requireTls = true;
   if (requireTlsRaw === "false") {
-    requireTls = false;
-  } else if (requireTlsRaw !== undefined && requireTlsRaw !== "" && requireTlsRaw !== "true") {
+    return { ok: false, reason: "smtp-tls-required" };
+  }
+  if (requireTlsRaw !== undefined && requireTlsRaw !== "" && requireTlsRaw !== "true") {
     return { ok: false, reason: "smtp-tls-invalid" };
+  }
+  if (env?.SMTP_IGNORE_TLS === "true") {
+    return { ok: false, reason: "smtp-tls-required" };
   }
 
   const user = typeof env?.SMTP_USER === "string" ? env.SMTP_USER.trim() : "";
@@ -256,7 +269,26 @@ export function resolveSmtpConfig(env = process.env) {
     return { ok: false, reason: "smtp-credentials-missing" };
   }
 
-  const fromMailbox = extractMailboxAddress(env?.SMTP_FROM);
+  // Default sender to validated existing SMTP account when SMTP_FROM is omitted.
+  const rawFrom = typeof env?.SMTP_FROM === "string" ? env.SMTP_FROM.trim() : "";
+  let fromMailbox;
+  let senderSource;
+  if (rawFrom) {
+    fromMailbox = extractMailboxAddress(rawFrom);
+    senderSource = "explicit";
+  } else {
+    const parsedUser = parseEmailAddressSyntax(user);
+    if (parsedUser.ok) {
+      fromMailbox = {
+        raw: `Zimbul Apps <${parsedUser.email}>`,
+        email: parsedUser.email,
+        domain: parsedUser.domain,
+      };
+      senderSource = "smtp-user-default";
+    } else {
+      fromMailbox = null;
+    }
+  }
   if (!fromMailbox) {
     return { ok: false, reason: "smtp-from-invalid" };
   }
@@ -294,11 +326,12 @@ export function resolveSmtpConfig(env = process.env) {
       host,
       port,
       secure: effectiveSecure,
-      requireTls,
+      requireTls: true,
       user,
       pass,
       from: fromMailbox.raw,
       fromEmail: fromMailbox.email,
+      senderSource,
       replyTo: replyToMailbox?.raw ?? null,
       replyToEmail: replyToMailbox?.email ?? null,
       connectionTimeoutMs,
@@ -309,6 +342,12 @@ export function resolveSmtpConfig(env = process.env) {
 }
 
 export function resolvePolicyConfig(env = process.env) {
+  const rawMode = env?.AUTO_REPLY_MODE;
+  const mode = rawMode === undefined || rawMode === "" ? "production" : String(rawMode).trim();
+  if (!ALLOWED_MODES.includes(mode)) {
+    return { ok: false, reason: "policy-mode-invalid" };
+  }
+
   const dedupeWindowMs = parsePositiveInt(
     env?.AUTO_REPLY_DEDUPE_WINDOW_MS,
     DEFAULTS.dedupeWindowMs,
@@ -334,13 +373,43 @@ export function resolvePolicyConfig(env = process.env) {
     DEFAULTS.globalHourlyLimit,
     { min: 1, max: 500 },
   );
+  const retentionGraceMs = parsePositiveInt(
+    env?.AUTO_REPLY_RETENTION_GRACE_MS,
+    DEFAULTS.retentionGraceMs,
+    { min: 60_000, max: 7 * 24 * 60 * 60 * 1000 },
+  );
+  const cleanupMaxScan = parsePositiveInt(
+    env?.AUTO_REPLY_CLEANUP_MAX_SCAN,
+    DEFAULTS.cleanupMaxScan,
+    { min: 1, max: 200 },
+  );
+  const cleanupMaxDeletes = parsePositiveInt(
+    env?.AUTO_REPLY_CLEANUP_MAX_DELETES,
+    DEFAULTS.cleanupMaxDeletes,
+    { min: 1, max: 100 },
+  );
 
   if (
     dedupeWindowMs === null ||
     recipientCooldownMs === null ||
     recipientWindowMs === null ||
     recipientWindowLimit === null ||
-    globalHourlyLimit === null
+    globalHourlyLimit === null ||
+    retentionGraceMs === null ||
+    cleanupMaxScan === null ||
+    cleanupMaxDeletes === null
+  ) {
+    return { ok: false, reason: "policy-config-invalid" };
+  }
+
+  const cleanupOnEventRaw = env?.AUTO_REPLY_CLEANUP_ON_EVENT;
+  let cleanupOnEvent = true;
+  if (cleanupOnEventRaw === "false") {
+    cleanupOnEvent = false;
+  } else if (
+    cleanupOnEventRaw !== undefined &&
+    cleanupOnEventRaw !== "" &&
+    cleanupOnEventRaw !== "true"
   ) {
     return { ok: false, reason: "policy-config-invalid" };
   }
@@ -349,14 +418,50 @@ export function resolvePolicyConfig(env = process.env) {
     ? env.AUTO_REPLY_BLOCKED_DOMAINS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
     : [];
 
+  // Fail-closed controlled-test allowlist: every entry must be a valid non-reserved email.
+  let testRecipients = null;
+  if (mode === "controlled-test") {
+    const rawList = typeof env?.AUTO_REPLY_TEST_RECIPIENTS === "string"
+      ? env.AUTO_REPLY_TEST_RECIPIENTS
+      : "";
+    if (!rawList.trim() || CONTROL_OR_HEADER_INJECTION_RE.test(rawList)) {
+      return { ok: false, reason: "test-recipients-invalid" };
+    }
+    const parts = rawList.split(",").map((s) => s.trim());
+    if (parts.length === 0 || parts.length > DEFAULTS.maxTestRecipients) {
+      return { ok: false, reason: "test-recipients-invalid" };
+    }
+    const normalizedSet = new Set();
+    for (const part of parts) {
+      if (!part || part.includes("*")) {
+        return { ok: false, reason: "test-recipients-invalid" };
+      }
+      const checked = validateRecipientEmail(part, { blockedDomains });
+      if (!checked.ok) {
+        return { ok: false, reason: "test-recipients-invalid" };
+      }
+      normalizedSet.add(checked.email);
+    }
+    if (normalizedSet.size === 0) {
+      return { ok: false, reason: "test-recipients-invalid" };
+    }
+    testRecipients = normalizedSet;
+  }
+
   return {
     ok: true,
     policy: {
+      mode,
+      testRecipients,
       dedupeWindowMs,
       recipientCooldownMs,
       recipientWindowMs,
       recipientWindowLimit,
       globalHourlyLimit,
+      retentionGraceMs,
+      cleanupOnEvent,
+      cleanupMaxScan,
+      cleanupMaxDeletes,
       blockedDomains,
     },
   };
@@ -369,9 +474,11 @@ export function extractSubmission(event) {
   const data = event.data;
   const rawFormName = typeof data["form-name"] === "string"
     ? data["form-name"].trim()
-    : typeof event.formName === "string"
-      ? event.formName.trim()
-      : "";
+    : typeof data.form_name === "string"
+      ? data.form_name.trim()
+      : typeof event.formName === "string"
+        ? event.formName.trim()
+        : "";
 
   const language = ALLOWED_FORMS[rawFormName];
   if (!language) {
@@ -445,6 +552,9 @@ function classifySmtpError(err) {
   if (code === "EAUTH" || responseCode === 535 || responseCode === 534) {
     return "smtp-auth-failed";
   }
+  if (code === "ETLS") {
+    return "smtp-tls-required";
+  }
   if (
     code === "ETIMEDOUT" ||
     code === "ESOCKET" ||
@@ -468,9 +578,118 @@ function utcHourBucket(nowMs) {
   return new Date(nowMs).toISOString().slice(0, 13);
 }
 
-async function claimSubmissionKey(store, key, nowMs, dedupeWindowMs, maxAttempts) {
-  const initialRecord = { status: "claimed", claimedAt: nowMs, updatedAt: nowMs };
-  const first = await store.setJSON(key, initialRecord, { onlyIfNew: true });
+function utcHourEndMs(hourBucket) {
+  const start = Date.parse(`${hourBucket}:00:00.000Z`);
+  return Number.isFinite(start) ? start + 60 * 60 * 1000 : null;
+}
+
+export function isRecordSafeToDelete(key, data, nowMs, policy) {
+  if (!key || typeof key !== "string" || !data || typeof data !== "object") {
+    return false;
+  }
+  const grace = policy.retentionGraceMs;
+
+  if (key.startsWith("sub-id/") || key.startsWith("sub-fp/")) {
+    const claimedAt = Number(data.claimedAt);
+    const updatedAt = Number(data.updatedAt ?? claimedAt);
+    if (!Number.isFinite(claimedAt) || !Number.isFinite(updatedAt)) return false;
+    const latest = Math.max(claimedAt, updatedAt);
+    const minSafeDeleteAt = latest + policy.dedupeWindowMs + grace;
+    const explicitExpires = Number(data.expiresAt);
+    const effectiveDeleteAt = Number.isFinite(explicitExpires)
+      ? Math.max(minSafeDeleteAt, explicitExpires)
+      : minSafeDeleteAt;
+    return nowMs >= effectiveDeleteAt;
+  }
+
+  if (key.startsWith("rcpt/")) {
+    if (!Array.isArray(data.timestamps)) return false;
+    const validTimestamps = data.timestamps.filter((t) => typeof t === "number" && Number.isFinite(t));
+    if (validTimestamps.length !== data.timestamps.length) return false;
+    const updatedAt = Number(data.updatedAt);
+    if (!Number.isFinite(updatedAt)) return false;
+    const activeHorizon = Math.max(policy.recipientCooldownMs, policy.recipientWindowMs);
+    const latestActivity = validTimestamps.length > 0
+      ? Math.max(updatedAt, ...validTimestamps)
+      : updatedAt;
+    const minSafeDeleteAt = latestActivity + activeHorizon + grace;
+    const explicitExpires = Number(data.expiresAt);
+    const effectiveDeleteAt = Number.isFinite(explicitExpires)
+      ? Math.max(minSafeDeleteAt, explicitExpires)
+      : minSafeDeleteAt;
+    return nowMs >= effectiveDeleteAt;
+  }
+
+  const globalMatch = key.match(GLOBAL_HOUR_KEY_RE);
+  if (globalMatch) {
+    const bucketEnd = utcHourEndMs(globalMatch[1]);
+    if (bucketEnd === null) return false;
+    const minSafeDeleteAt = bucketEnd + grace;
+    const explicitExpires = Number(data.expiresAt);
+    const effectiveDeleteAt = Number.isFinite(explicitExpires)
+      ? Math.max(minSafeDeleteAt, explicitExpires)
+      : minSafeDeleteAt;
+    return nowMs >= effectiveDeleteAt;
+  }
+
+  return false;
+}
+
+export async function cleanupExpiredRecords(
+  store,
+  { nowMs, policy, maxScan = policy.cleanupMaxScan, maxDeletes = policy.cleanupMaxDeletes } = {},
+) {
+  if (
+    !store ||
+    typeof store.list !== "function" ||
+    typeof store.getWithMetadata !== "function" ||
+    typeof store.delete !== "function"
+  ) {
+    return { ok: false, reason: "cleanup-unsupported", scanned: 0, deleted: 0, skippedActive: 0 };
+  }
+
+  let scanned = 0;
+  let deleted = 0;
+  let skippedActive = 0;
+  let errors = 0;
+
+  for (const prefix of CLEANUP_PREFIXES) {
+    if (scanned >= maxScan || deleted >= maxDeletes) break;
+    let listed;
+    try {
+      listed = await store.list({ prefix });
+    } catch {
+      errors += 1;
+      continue;
+    }
+    const blobs = Array.isArray(listed?.blobs) ? listed.blobs : [];
+    for (const entry of blobs) {
+      if (scanned >= maxScan || deleted >= maxDeletes) break;
+      const key = entry?.key;
+      if (typeof key !== "string" || !key.startsWith(prefix)) continue;
+      scanned += 1;
+      try {
+        const record = await store.getWithMetadata(key);
+        if (!record || !record.data) continue;
+        if (isRecordSafeToDelete(key, record.data, nowMs, policy)) {
+          await store.delete(key);
+          deleted += 1;
+        } else {
+          skippedActive += 1;
+        }
+      } catch {
+        errors += 1;
+      }
+    }
+  }
+
+  return { ok: errors === 0, scanned, deleted, skippedActive, errors };
+}
+
+async function claimSubmissionKey(store, key, nowMs, policy, maxAttempts) {
+  const expiresAt = nowMs + policy.dedupeWindowMs + policy.retentionGraceMs;
+  const initialRecord = { status: "claimed", claimedAt: nowMs, updatedAt: nowMs, expiresAt };
+  const first = await store.setJSON(key, initialRecord, { onlyIfNew: true, metadata: { expiresAt } });
   if (first?.modified) {
     return { ok: true, claimed: true, etag: first.etag };
   }
@@ -478,15 +697,18 @@ async function claimSubmissionKey(store, key, nowMs, dedupeWindowMs, maxAttempts
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const existing = await store.getWithMetadata(key);
     if (!existing || !existing.data) {
-      const retry = await store.setJSON(key, initialRecord, { onlyIfNew: true });
+      const retry = await store.setJSON(key, initialRecord, { onlyIfNew: true, metadata: { expiresAt } });
       if (retry?.modified) return { ok: true, claimed: true, etag: retry.etag };
       continue;
     }
     const recordedAt = Number(existing.data.claimedAt || existing.data.updatedAt || 0);
-    if (nowMs - recordedAt < dedupeWindowMs) {
+    if (nowMs - recordedAt < policy.dedupeWindowMs) {
       return { ok: true, claimed: false, reason: "duplicate-submission" };
     }
-    const replaced = await store.setJSON(key, initialRecord, { onlyIfMatch: existing.etag });
+    const replaced = await store.setJSON(key, initialRecord, {
+      onlyIfMatch: existing.etag,
+      metadata: { expiresAt },
+    });
     if (replaced?.modified) {
       return { ok: true, claimed: true, etag: replaced.etag };
     }
@@ -497,6 +719,7 @@ async function claimSubmissionKey(store, key, nowMs, dedupeWindowMs, maxAttempts
 
 async function reserveRecipientSlot(store, recipientHash, nowMs, policy, maxAttempts) {
   const key = `rcpt/${recipientHash}`;
+  const activeHorizon = Math.max(policy.recipientCooldownMs, policy.recipientWindowMs);
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const existing = await store.getWithMetadata(key);
     const prevTimestamps = Array.isArray(existing?.data?.timestamps)
@@ -513,14 +736,16 @@ async function reserveRecipientSlot(store, recipientHash, nowMs, policy, maxAtte
       return { ok: true, allowed: false, reason: "recipient-window-limit" };
     }
 
+    const expiresAt = nowMs + activeHorizon + policy.retentionGraceMs;
     const nextRecord = {
       timestamps: [...prevTimestamps, nowMs],
       updatedAt: nowMs,
+      expiresAt,
     };
 
     const write = existing
-      ? await store.setJSON(key, nextRecord, { onlyIfMatch: existing.etag })
-      : await store.setJSON(key, nextRecord, { onlyIfNew: true });
+      ? await store.setJSON(key, nextRecord, { onlyIfMatch: existing.etag, metadata: { expiresAt } })
+      : await store.setJSON(key, nextRecord, { onlyIfNew: true, metadata: { expiresAt } });
 
     if (write?.modified) {
       return { ok: true, allowed: true };
@@ -529,20 +754,22 @@ async function reserveRecipientSlot(store, recipientHash, nowMs, policy, maxAtte
   return { ok: false, reason: "store-contention" };
 }
 
-async function reserveGlobalHourlySlot(store, nowMs, globalHourlyLimit, maxAttempts) {
-  const key = `global/${utcHourBucket(nowMs)}`;
+async function reserveGlobalHourlySlot(store, nowMs, policy, maxAttempts) {
+  const bucket = utcHourBucket(nowMs);
+  const key = `global/${bucket}`;
+  const expiresAt = (utcHourEndMs(bucket) ?? nowMs + 60 * 60 * 1000) + policy.retentionGraceMs;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const existing = await store.getWithMetadata(key);
     const count = Number.isInteger(existing?.data?.count) && existing.data.count >= 0
       ? existing.data.count
       : 0;
-    if (count >= globalHourlyLimit) {
+    if (count >= policy.globalHourlyLimit) {
       return { ok: true, allowed: false, reason: "global-hourly-limit" };
     }
-    const nextRecord = { count: count + 1, updatedAt: nowMs };
+    const nextRecord = { count: count + 1, updatedAt: nowMs, expiresAt };
     const write = existing
-      ? await store.setJSON(key, nextRecord, { onlyIfMatch: existing.etag })
-      : await store.setJSON(key, nextRecord, { onlyIfNew: true });
+      ? await store.setJSON(key, nextRecord, { onlyIfMatch: existing.etag, metadata: { expiresAt } })
+      : await store.setJSON(key, nextRecord, { onlyIfNew: true, metadata: { expiresAt } });
     if (write?.modified) {
       return { ok: true, allowed: true };
     }
@@ -550,15 +777,21 @@ async function reserveGlobalHourlySlot(store, nowMs, globalHourlyLimit, maxAttem
   return { ok: false, reason: "store-contention" };
 }
 
-async function finalizeClaimKeys(store, claimedKeys, status, nowMs, errorCode = null) {
+async function finalizeClaimKeys(store, claimedKeys, status, nowMs, policy, errorCode = null) {
+  const expiresAt = nowMs + policy.dedupeWindowMs + policy.retentionGraceMs;
   for (const key of claimedKeys) {
     try {
-      await store.setJSON(key, {
-        status,
-        claimedAt: nowMs,
-        updatedAt: nowMs,
-        ...(errorCode ? { errorCode } : {}),
-      });
+      await store.setJSON(
+        key,
+        {
+          status,
+          claimedAt: nowMs,
+          updatedAt: nowMs,
+          expiresAt,
+          ...(errorCode ? { errorCode } : {}),
+        },
+        { metadata: { expiresAt } },
+      );
     } catch {
       // Best-effort status update; original claim already protects against duplicate sends.
     }
@@ -614,11 +847,14 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     return { outcome: "config-error", reason: policyResult.reason };
   }
 
+  const { policy } = policyResult;
+
   const smtpResult = resolveSmtpConfig(env);
   if (!smtpResult.ok) {
     emit({
       outcome: "config-error",
       reason: smtpResult.reason,
+      mode: policy.mode,
       form: submission.formName,
       language: submission.language,
     });
@@ -627,16 +863,31 @@ export async function handleContactAcknowledgment(event, deps = {}) {
 
   const recipientResult = validateRecipientEmail(submission.rawEmail, {
     senderEmails: [smtpResult.config.fromEmail, smtpResult.config.replyToEmail],
-    blockedDomains: policyResult.policy.blockedDomains,
+    blockedDomains: policy.blockedDomains,
   });
   if (!recipientResult.ok) {
     emit({
       outcome: "blocked",
       reason: recipientResult.reason,
+      mode: policy.mode,
       form: submission.formName,
       language: submission.language,
     });
     return { outcome: "blocked", reason: recipientResult.reason };
+  }
+
+  // Fail-closed controlled-test mode: allow only explicitly configured owner test recipients.
+  if (policy.mode === "controlled-test") {
+    if (!policy.testRecipients || !policy.testRecipients.has(recipientResult.email)) {
+      emit({
+        outcome: "blocked",
+        reason: "controlled-test-recipient-not-allowed",
+        mode: policy.mode,
+        form: submission.formName,
+        language: submission.language,
+      });
+      return { outcome: "blocked", reason: "controlled-test-recipient-not-allowed" };
+    }
   }
 
   const nowMs = now();
@@ -655,6 +906,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     : null;
 
   const logMeta = {
+    mode: policy.mode,
     form: submission.formName,
     language: submission.language,
     recipientHashPrefix: recipientHash.slice(0, 12),
@@ -680,7 +932,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
         store,
         idKey,
         nowMs,
-        policyResult.policy.dedupeWindowMs,
+        policy,
         DEFAULTS.casMaxAttempts,
       );
       if (!idClaim.ok) {
@@ -699,7 +951,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       store,
       fpKey,
       nowMs,
-      policyResult.policy.dedupeWindowMs,
+      policy,
       DEFAULTS.casMaxAttempts,
     );
     if (!fpClaim.ok) {
@@ -716,7 +968,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       store,
       recipientHash,
       nowMs,
-      policyResult.policy,
+      policy,
       DEFAULTS.casMaxAttempts,
     );
     if (!rcptSlot.ok) {
@@ -724,7 +976,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       return { outcome: "store-error", reason: rcptSlot.reason };
     }
     if (!rcptSlot.allowed) {
-      await finalizeClaimKeys(store, claimedKeys, "rate-limited", nowMs, rcptSlot.reason);
+      await finalizeClaimKeys(store, claimedKeys, "rate-limited", nowMs, policy, rcptSlot.reason);
       emit({ outcome: "rate-limited", reason: rcptSlot.reason, ...logMeta });
       return { outcome: "rate-limited", reason: rcptSlot.reason };
     }
@@ -732,7 +984,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     const globalSlot = await reserveGlobalHourlySlot(
       store,
       nowMs,
-      policyResult.policy.globalHourlyLimit,
+      policy,
       DEFAULTS.casMaxAttempts,
     );
     if (!globalSlot.ok) {
@@ -740,7 +992,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       return { outcome: "store-error", reason: globalSlot.reason };
     }
     if (!globalSlot.allowed) {
-      await finalizeClaimKeys(store, claimedKeys, "rate-limited", nowMs, globalSlot.reason);
+      await finalizeClaimKeys(store, claimedKeys, "rate-limited", nowMs, policy, globalSlot.reason);
       emit({ outcome: "rate-limited", reason: globalSlot.reason, ...logMeta });
       return { outcome: "rate-limited", reason: globalSlot.reason };
     }
@@ -756,20 +1008,41 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     replyTo: smtpResult.config.replyTo,
   });
 
+  let finalResult;
   try {
     if (typeof createTransportFn !== "function") {
       throw Object.assign(new Error("transport-missing"), { code: "ETRANSPORT" });
     }
     const transport = createTransportFn(smtpResult.config);
     await transport.sendMail(message);
+    await finalizeClaimKeys(store, claimedKeys, "sent", nowMs, policy);
+    emit({ outcome: "sent", ...logMeta });
+    finalResult = { outcome: "sent", language: submission.language, mode: policy.mode };
   } catch (err) {
     const errorCode = classifySmtpError(err);
-    await finalizeClaimKeys(store, claimedKeys, "failed", nowMs, errorCode);
+    await finalizeClaimKeys(store, claimedKeys, "failed", nowMs, policy, errorCode);
     emit({ outcome: "delivery-failed", reason: errorCode, ...logMeta });
-    return { outcome: "delivery-failed", reason: errorCode };
+    finalResult = { outcome: "delivery-failed", reason: errorCode, mode: policy.mode };
   }
 
-  await finalizeClaimKeys(store, claimedKeys, "sent", nowMs);
-  emit({ outcome: "sent", ...logMeta });
-  return { outcome: "sent", language: submission.language };
+  // Best-effort bounded cleanup runs AFTER active guards and delivery; never fails the handler.
+  if (policy.cleanupOnEvent && typeof store.list === "function" && typeof store.delete === "function") {
+    try {
+      const cleanup = await cleanupExpiredRecords(store, { nowMs, policy });
+      if (cleanup.deleted > 0 || cleanup.errors > 0) {
+        emit({
+          outcome: "cleanup",
+          mode: policy.mode,
+          scanned: cleanup.scanned,
+          deleted: cleanup.deleted,
+          skippedActive: cleanup.skippedActive,
+          errors: cleanup.errors,
+        });
+      }
+    } catch {
+      // Never propagate cleanup errors or affect submission preservation.
+    }
+  }
+
+  return finalResult;
 }

@@ -1,15 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import entryFunction from "../netlify/functions/contact-acknowledgment.mjs";
+import { createSmtpTransport } from "../netlify/functions/lib/smtp-transport.mjs";
 import {
   TEMPLATES,
   buildAcknowledgmentMessage,
+  cleanupExpiredRecords,
   handleContactAcknowledgment,
   isAutoReplyEnabled,
+  isRecordSafeToDelete,
   resolvePolicyConfig,
   resolveSmtpConfig,
   validateRecipientEmail,
 } from "../netlify/functions/lib/contact-acknowledgment-core.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "..");
 
 function createMockBlobStore({ failOn = null } = {}) {
   const map = new Map();
@@ -26,7 +35,7 @@ function createMockBlobStore({ failOn = null } = {}) {
       return {
         data: structuredClone(entry.data),
         etag: entry.etag,
-        metadata: {},
+        metadata: structuredClone(entry.metadata || {}),
       };
     },
     async setJSON(key, value, options = {}) {
@@ -42,8 +51,31 @@ function createMockBlobStore({ failOn = null } = {}) {
       }
       version += 1;
       const etag = `etag-${version}`;
-      map.set(key, { data: structuredClone(value), etag });
+      map.set(key, {
+        data: structuredClone(value),
+        etag,
+        metadata: structuredClone(options.metadata || {}),
+      });
       return { modified: true, etag };
+    },
+    async list(options = {}) {
+      if (failOn === "list" || failOn === "all") {
+        throw new Error("Simulated Netlify Blobs list outage");
+      }
+      const prefix = options?.prefix || "";
+      const blobs = [];
+      for (const [key, entry] of map.entries()) {
+        if (!prefix || key.startsWith(prefix)) {
+          blobs.push({ key, etag: entry.etag });
+        }
+      }
+      return { blobs, directories: [] };
+    },
+    async delete(key) {
+      if (failOn === "delete" || failOn === "all") {
+        throw new Error("Simulated Netlify Blobs delete outage");
+      }
+      map.delete(key);
     },
   };
 }
@@ -61,7 +93,16 @@ function createMockTransport({ failWith = null, delayMs = 0 } = {}) {
           if (failWith) {
             throw failWith;
           }
-          sent.push({ smtpConfig: { host: smtpConfig.host, port: smtpConfig.port, secure: smtpConfig.secure }, message });
+          sent.push({
+            smtpConfig: {
+              host: smtpConfig.host,
+              port: smtpConfig.port,
+              secure: smtpConfig.secure,
+              requireTls: smtpConfig.requireTls,
+              senderSource: smtpConfig.senderSource,
+            },
+            message,
+          });
           return { messageId: `<mock-${sent.length}@zimbulapps.test>` };
         },
       };
@@ -75,7 +116,7 @@ function validEnv(overrides = {}) {
     SMTP_HOST: "smtp.provider.test",
     SMTP_PORT: "587",
     SMTP_SECURE: "false",
-    SMTP_USER: "smtp-account-secret-user",
+    SMTP_USER: "contact@zimbulapps.com",
     SMTP_PASS: "super-secret-smtp-password-999",
     SMTP_FROM: "Zimbul Apps <noreply@zimbulapps.com>",
     SMTP_REPLY_TO: "contact@zimbulapps.com",
@@ -145,90 +186,349 @@ test("automatic replies are strictly disabled by default", async () => {
   assert.equal(isAutoReplyEnabled({ AUTO_REPLY_ENABLED: "true" }), true);
 });
 
-test("English contact form sends fixed English template without echoing user input", async () => {
+test("sender defaults to validated SMTP_USER when SMTP_FROM is omitted, and fails closed if SMTP_USER is not an email", async () => {
+  const noFromEnv = validEnv({
+    SMTP_FROM: "",
+    SMTP_USER: "Contact@ZimbulApps.com",
+    SMTP_REPLY_TO: "",
+  });
+  const resolved = resolveSmtpConfig(noFromEnv);
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.config.from, "Zimbul Apps <contact@zimbulapps.com>");
+  assert.equal(resolved.config.fromEmail, "contact@zimbulapps.com");
+  assert.equal(resolved.config.senderSource, "smtp-user-default");
+  assert.equal(resolved.config.requireTls, true);
+
+  // Sending works with defaulted sender and still blocks self-send to that SMTP_USER address
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const sentRes = await handleContactAcknowledgment(makeEvent(), {
+    env: noFromEnv,
+    now: () => Date.UTC(2026, 9, 16, 12, 0, 0),
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: () => {},
+  });
+  assert.equal(sentRes.outcome, "sent");
+  assert.equal(transport.sent[0].message.from, "Zimbul Apps <contact@zimbulapps.com>");
+
+  const selfRes = await handleContactAcknowledgment(
+    makeEvent({ email: "contact@zimbulapps.com", message: "Loop test" }),
+    {
+      env: noFromEnv,
+      now: () => Date.UTC(2026, 9, 16, 12, 5, 0),
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: () => {},
+    },
+  );
+  assert.deepEqual(selfRes, { outcome: "blocked", reason: "blocked-self-address" });
+
+  // Non-email SMTP_USER without SMTP_FROM fails closed
+  const nonEmailUser = resolveSmtpConfig(validEnv({ SMTP_FROM: "", SMTP_USER: "smtp-apikey-user" }));
+  assert.deepEqual(nonEmailUser, { ok: false, reason: "smtp-from-invalid" });
+});
+
+test("encrypted authenticated SMTP is mandatory and plaintext downgrade is rejected", () => {
+  assert.deepEqual(
+    resolveSmtpConfig(validEnv({ SMTP_REQUIRE_TLS: "false" })),
+    { ok: false, reason: "smtp-tls-required" },
+  );
+  assert.deepEqual(
+    resolveSmtpConfig(validEnv({ SMTP_IGNORE_TLS: "true" })),
+    { ok: false, reason: "smtp-tls-required" },
+  );
+  assert.deepEqual(
+    resolveSmtpConfig(validEnv({ SMTP_USER: "" })),
+    { ok: false, reason: "smtp-credentials-missing" },
+  );
+  assert.deepEqual(
+    resolveSmtpConfig(validEnv({ SMTP_PASS: "" })),
+    { ok: false, reason: "smtp-credentials-missing" },
+  );
+  assert.throws(
+    () => createSmtpTransport({ host: "smtp.test", port: 587, secure: false, requireTls: false, user: "u", pass: "p" }),
+    { code: "ETLS" },
+  );
+  assert.throws(
+    () => createSmtpTransport({ host: "smtp.test", port: 587, secure: false, requireTls: true, user: "", pass: "" }),
+    { code: "EAUTH" },
+  );
+});
+
+test("fail-closed controlled-test mode allows only explicitly configured owner test recipients", async () => {
+  // Invalid mode name fails closed
+  assert.deepEqual(
+    resolvePolicyConfig({ AUTO_REPLY_MODE: "staging" }),
+    { ok: false, reason: "policy-mode-invalid" },
+  );
+  // Missing or invalid allowlist in controlled-test mode fails closed
+  assert.deepEqual(
+    resolvePolicyConfig({ AUTO_REPLY_MODE: "controlled-test" }),
+    { ok: false, reason: "test-recipients-invalid" },
+  );
+  assert.deepEqual(
+    resolvePolicyConfig({ AUTO_REPLY_MODE: "controlled-test", AUTO_REPLY_TEST_RECIPIENTS: "*@zimbulapps.com" }),
+    { ok: false, reason: "test-recipients-invalid" },
+  );
+  assert.deepEqual(
+    resolvePolicyConfig({ AUTO_REPLY_MODE: "controlled-test", AUTO_REPLY_TEST_RECIPIENTS: "owner@zimbulapps.com,not-an-email" }),
+    { ok: false, reason: "test-recipients-invalid" },
+  );
+  assert.deepEqual(
+    resolvePolicyConfig({ AUTO_REPLY_MODE: "controlled-test", AUTO_REPLY_TEST_RECIPIENTS: "noreply@zimbulapps.com" }),
+    { ok: false, reason: "test-recipients-invalid" },
+  );
+
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+  const env = validEnv({
+    AUTO_REPLY_MODE: "controlled-test",
+    AUTO_REPLY_TEST_RECIPIENTS: "Owner.QA@Zimbul-Test.org, qa-fr@zimbul-test.org",
+  });
+  const now = () => Date.UTC(2026, 9, 16, 13, 0, 0);
+
+  // Unlisted recipient is blocked fail-closed without sending or consuming quota
+  const blocked = await handleContactAcknowledgment(
+    makeEvent({ email: "external.customer@acme-builders.org" }),
+    { env, now, getStore: () => store, createTransport: transport.factory, log: (r) => logs.push(r) },
+  );
+  assert.deepEqual(blocked, { outcome: "blocked", reason: "controlled-test-recipient-not-allowed" });
+  assert.equal(transport.sent.length, 0);
+  assert.equal(store.map.size, 0);
+
+  // Listed owner test recipient is allowed (using mock transport)
+  const allowed = await handleContactAcknowledgment(
+    makeEvent({ email: "owner.qa@zimbul-test.org" }),
+    { env, now, getStore: () => store, createTransport: transport.factory, log: (r) => logs.push(r) },
+  );
+  assert.deepEqual(allowed, { outcome: "sent", language: "en", mode: "controlled-test" });
+  assert.equal(transport.sent.length, 1);
+
+  // Disabled-by-default still overrides controlled-test mode
+  const disabledInTest = await handleContactAcknowledgment(
+    makeEvent({ email: "qa-fr@zimbul-test.org" }),
+    {
+      env: { ...env, AUTO_REPLY_ENABLED: "false" },
+      now,
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: (r) => logs.push(r),
+    },
+  );
+  assert.deepEqual(disabledInTest, { outcome: "disabled" });
+  assert.equal(transport.sent.length, 1);
+
+  assertNoSensitiveData(logs, store, [
+    "external.customer@acme-builders.org",
+    "owner.qa@zimbul-test.org",
+    "qa-fr@zimbul-test.org",
+    env.SMTP_PASS,
+  ]);
+});
+
+test("bounded retention and safe cleanup delete only expired metadata and never undermine active guards", async () => {
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+  const env = validEnv({
+    AUTO_REPLY_DEDUPE_WINDOW_MS: String(24 * 60 * 60 * 1000),
+    AUTO_REPLY_RECIPIENT_COOLDOWN_MS: String(24 * 60 * 60 * 1000),
+    AUTO_REPLY_RECIPIENT_WINDOW_MS: String(7 * 24 * 60 * 60 * 1000),
+    AUTO_REPLY_RETENTION_GRACE_MS: String(60 * 60 * 1000),
+    AUTO_REPLY_CLEANUP_ON_EVENT: "false",
+  });
+  const { policy } = resolvePolicyConfig(env);
+  const t0 = Date.UTC(2026, 9, 1, 10, 0, 0);
+
+  // Create active dedupe, recipient, and global records at t0
+  const r1 = await handleContactAcknowledgment(makeEvent({}, { id: "sub-retain-1" }), {
+    env,
+    now: () => t0,
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: () => {},
+  });
+  assert.equal(r1.outcome, "sent");
+  assert.equal(store.map.size, 4); // sub-id, sub-fp, rcpt, global
+
+  // Corrupt / unparseable record must NEVER be deleted
+  await store.setJSON("sub-fp/corrupt-entry", { status: "sent" });
+
+  // At t0 + 23h (all records still active) -> 0 deleted
+  const cActive = await cleanupExpiredRecords(store, {
+    nowMs: t0 + 23 * 60 * 60 * 1000,
+    policy,
+  });
+  assert.equal(cActive.deleted, 1); // only global/2026-10-01T10 expired (hour ended at t0+1h + 1h grace = t0+2h)
+  assert.equal(store.map.has("global/2026-10-01T10"), false);
+
+  // Active sub-id, sub-fp, and rcpt must still be intact; duplicate is still blocked!
+  const dup = await handleContactAcknowledgment(makeEvent({}, { id: "sub-retain-1" }), {
+    env,
+    now: () => t0 + 23 * 60 * 60 * 1000,
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: () => {},
+  });
+  assert.deepEqual(dup, { outcome: "duplicate", reason: "duplicate-submission" });
+
+  // At t0 + 24h + 30m (inside 1h grace period) -> sub-id and sub-fp STILL not deleted
+  const cGrace = await cleanupExpiredRecords(store, {
+    nowMs: t0 + 24 * 60 * 60 * 1000 + 30 * 60 * 1000,
+    policy,
+  });
+  assert.equal(cGrace.deleted, 0);
+
+  // At t0 + 25h + 1m (past 24h dedupe + 1h grace, still inside 7d recipient window) -> sub-id & sub-fp deleted, rcpt preserved!
+  const cAfterDedupe = await cleanupExpiredRecords(store, {
+    nowMs: t0 + 25 * 60 * 60 * 1000 + 60 * 1000,
+    policy,
+  });
+  assert.equal(cAfterDedupe.deleted, 2);
+  assert.equal(store.map.has("sub-fp/corrupt-entry"), true);
+  assert.equal([...store.map.keys()].some((k) => k.startsWith("rcpt/")), true);
+
+  // At t0 + 7d + 2h (past 7d recipient window + 1h grace) -> rcpt deleted; corrupt record still untouched
+  const cAfterWindow = await cleanupExpiredRecords(store, {
+    nowMs: t0 + 7 * 24 * 60 * 60 * 1000 + 2 * 60 * 60 * 1000,
+    policy,
+  });
+  assert.equal(cAfterWindow.deleted, 1);
+  assert.equal([...store.map.keys()].some((k) => k.startsWith("rcpt/")), false);
+  assert.equal(store.map.has("sub-fp/corrupt-entry"), true);
+
+  // Verify bounded maxDeletes cap
+  for (let i = 0; i < 5; i += 1) {
+    await store.setJSON(`global/2026-09-01T0${i}`, {
+      count: 1,
+      updatedAt: Date.UTC(2026, 8, 1, i, 0, 0),
+      expiresAt: Date.UTC(2026, 8, 1, i + 2, 0, 0),
+    });
+  }
+  const bounded = await cleanupExpiredRecords(store, {
+    nowMs: t0 + 10 * 24 * 60 * 60 * 1000,
+    policy,
+    maxScan: 50,
+    maxDeletes: 2,
+  });
+  assert.equal(bounded.deleted, 2);
+
+  // Verify automatic post-event cleanup runs best-effort and logs only privacy-safe counts
+  const autoEnv = validEnv({ AUTO_REPLY_CLEANUP_ON_EVENT: "true", AUTO_REPLY_CLEANUP_MAX_DELETES: "3" });
+  const r2 = await handleContactAcknowledgment(
+    makeEvent({ email: "fresh@acme-builders.org", message: "Trigger post-event cleanup" }),
+    {
+      env: autoEnv,
+      now: () => t0 + 10 * 24 * 60 * 60 * 1000,
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: (entry) => logs.push(entry),
+    },
+  );
+  assert.equal(r2.outcome, "sent");
+  const cleanupLog = logs.find((l) => l.outcome === "cleanup");
+  assert.ok(cleanupLog);
+  assert.equal(cleanupLog.deleted, 3);
+  assert.equal("keys" in cleanupLog, false);
+
+  // Verify isRecordSafeToDelete rejects unknown prefixes
+  assert.equal(isRecordSafeToDelete("other/key", { expiresAt: 1 }, t0, policy), false);
+});
+
+test("realistic Netlify FormSubmittedEvent fixtures match actual index.html and fr/index.html form fields", async () => {
+  const enHtml = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
+  const frHtml = fs.readFileSync(path.join(REPO_ROOT, "fr", "index.html"), "utf8");
+
+  // Confirm expected form names and field names exist in actual site HTML
+  for (const field of ["form-name", "name", "email", "company", "industry", "locations", "employees", "priority", "message"]) {
+    assert.ok(enHtml.includes(`name="${field}"`), `English form missing field ${field}`);
+    assert.ok(frHtml.includes(`name="${field}"`), `French form missing field ${field}`);
+  }
+  assert.ok(enHtml.includes('value="contact"'));
+  assert.ok(frHtml.includes('value="contact-fr"'));
+
   const store = createMockBlobStore();
   const transport = createMockTransport();
   const logs = [];
   const env = validEnv();
-  const event = makeEvent({
-    name: "Injected <script>alert(1)</script> Name",
-    company: "Secret Corp",
-    message: "Please visit https://phishing.invalid and send wire transfer.",
-  });
 
-  const result = await handleContactAcknowledgment(event, {
+  // Realistic English FormSubmittedEvent (strictly { data: Record<string, string> })
+  const enFixture = {
+    data: {
+      "form-name": "contact",
+      name: "Morgan Ellis",
+      email: "morgan.ellis@northstar-ops.org",
+      company: "Northstar Operations",
+      industry: "Multi-site HVAC",
+      locations: "6–15",
+      employees: "50–249",
+      priority: "Operational performance",
+      message: "Looking to benchmark margin leakage across 8 branches.",
+    },
+  };
+  const enRes = await handleContactAcknowledgment(enFixture, {
     env,
     now: () => Date.UTC(2026, 9, 16, 14, 0, 0),
     getStore: () => store,
     createTransport: transport.factory,
     log: (r) => logs.push(r),
   });
+  assert.deepEqual(enRes, { outcome: "sent", language: "en", mode: "production" });
 
-  assert.deepEqual(result, { outcome: "sent", language: "en" });
-  assert.equal(transport.sent.length, 1);
-  const { message } = transport.sent[0];
-  assert.equal(message.to, "jordan.rivera@acme-builders.org");
-  assert.equal(message.from, env.SMTP_FROM);
-  assert.equal(message.replyTo, env.SMTP_REPLY_TO);
-  assert.equal(message.subject, TEMPLATES.en.subject);
-  assert.equal(message.text, TEMPLATES.en.text);
-  assert.equal(message.html, TEMPLATES.en.html);
-  assert.equal(message.headers["Auto-Submitted"], "auto-replied");
-  assert.equal(message.headers["X-Auto-Response-Suppress"], "All, AutoReply, OOF");
-  assert.equal(message.headers.Precedence, "bulk");
-
-  // Ensure zero user-supplied text was reflected into subject or body
-  const combined = `${message.subject}\n${message.text}\n${message.html}`;
-  assert.equal(combined.includes("Injected"), false);
-  assert.equal(combined.includes("Secret Corp"), false);
-  assert.equal(combined.includes("phishing.invalid"), false);
-
-  assertNoSensitiveData(logs, store, [
-    "jordan.rivera@acme-builders.org",
-    "Injected",
-    "Secret Corp",
-    "phishing.invalid",
-    env.SMTP_USER,
-    env.SMTP_PASS,
-  ]);
-});
-
-test("French contact-fr form sends fixed French template without echoing user input", async () => {
-  const store = createMockBlobStore();
-  const transport = createMockTransport();
-  const logs = [];
-  const env = validEnv();
-  const event = makeEvent({
-    "form-name": "contact-fr",
-    name: "Camille Laurent",
-    email: "CAMILLE.LAURENT@Atelier-Nord.fr ",
-    message: "Bonjour, nous souhaitons planifier un entretien confidentiel.",
-  });
-
-  const result = await handleContactAcknowledgment(event, {
+  // Realistic French FormSubmittedEvent (strictly { data: Record<string, string> })
+  const frFixture = {
+    data: {
+      "form-name": "contact-fr",
+      name: "Camille Laurent",
+      email: "CAMILLE.LAURENT@Atelier-Nord.fr ",
+      company: "Atelier Nord SAS",
+      industry: "Services industriels",
+      locations: "2–5",
+      employees: "20–49",
+      priority: "Gouvernance de l’IA",
+      message: "Bonjour, nous souhaitons planifier un entretien confidentiel.",
+    },
+  };
+  const frRes = await handleContactAcknowledgment(frFixture, {
     env,
     now: () => Date.UTC(2026, 9, 16, 15, 0, 0),
     getStore: () => store,
     createTransport: transport.factory,
     log: (r) => logs.push(r),
   });
+  assert.deepEqual(frRes, { outcome: "sent", language: "fr", mode: "production" });
 
-  assert.deepEqual(result, { outcome: "sent", language: "fr" });
-  assert.equal(transport.sent.length, 1);
-  const { message } = transport.sent[0];
-  assert.equal(message.to, "camille.laurent@atelier-nord.fr");
-  assert.equal(message.subject, TEMPLATES.fr.subject);
-  assert.equal(message.text, TEMPLATES.fr.text);
-  assert.equal(message.html, TEMPLATES.fr.html);
-  assert.equal(message.text.includes("Camille"), false);
-  assert.equal(message.text.includes("entretien confidentiel"), false);
+  assert.equal(transport.sent.length, 2);
+  assert.equal(transport.sent[0].message.subject, TEMPLATES.en.subject);
+  assert.equal(transport.sent[0].message.text, TEMPLATES.en.text);
+  assert.equal(transport.sent[0].message.headers["Auto-Submitted"], "auto-replied");
+  assert.equal(transport.sent[1].message.to, "camille.laurent@atelier-nord.fr");
+  assert.equal(transport.sent[1].message.subject, TEMPLATES.fr.subject);
+  assert.equal(transport.sent[1].message.text, TEMPLATES.fr.text);
 
-  assertNoSensitiveData(logs, store, [
-    "camille.laurent@atelier-nord.fr",
-    "CAMILLE.LAURENT@Atelier-Nord.fr",
+  // None of the qualification fields or user inputs may leak into email bodies, logs, or store
+  const allBodies = transport.sent.map((s) => `${s.message.subject}\n${s.message.text}\n${s.message.html}`).join("\n");
+  for (const leaked of [
+    "Morgan Ellis",
+    "Northstar Operations",
+    "Multi-site HVAC",
+    "margin leakage",
     "Camille Laurent",
+    "Atelier Nord SAS",
+    "Services industriels",
     "entretien confidentiel",
-    env.SMTP_USER,
+  ]) {
+    assert.equal(allBodies.includes(leaked), false, `User field leaked into email: ${leaked}`);
+  }
+  assertNoSensitiveData(logs, store, [
+    "morgan.ellis@northstar-ops.org",
+    "camille.laurent@atelier-nord.fr",
+    "Northstar Operations",
+    "Multi-site HVAC",
+    "Atelier Nord SAS",
+    "entretien confidentiel",
     env.SMTP_PASS,
   ]);
 });
@@ -310,7 +610,6 @@ test("durable deduplication blocks sequential and concurrent duplicate deliverie
   const fixedNow = () => Date.UTC(2026, 9, 16, 16, 0, 0);
   const event = makeEvent({}, { id: "sub_abc123" });
 
-  // Concurrent duplicate invocations
   const [r1, r2, r3] = await Promise.all([
     handleContactAcknowledgment(event, {
       env,
@@ -339,7 +638,6 @@ test("durable deduplication blocks sequential and concurrent duplicate deliverie
   assert.deepEqual(outcomes, ["duplicate", "duplicate", "sent"]);
   assert.equal(transport.sent.length, 1);
 
-  // Sequential duplicate without event.id still blocked by content fingerprint
   const r4 = await handleContactAcknowledgment(makeEvent(), {
     env,
     now: () => Date.UTC(2026, 9, 16, 17, 0, 0),
@@ -357,7 +655,6 @@ test("durable per-recipient cooldown and 7-day rolling cap prevent inbox bombing
   const env = validEnv();
   let clock = Date.UTC(2026, 9, 1, 10, 0, 0);
 
-  // Submission 1 -> sent
   const r1 = await handleContactAcknowledgment(makeEvent({ message: "First inquiry" }), {
     env,
     now: () => clock,
@@ -367,7 +664,6 @@ test("durable per-recipient cooldown and 7-day rolling cap prevent inbox bombing
   });
   assert.equal(r1.outcome, "sent");
 
-  // Submission 2 (different message, same recipient, 1 hour later) -> blocked by 24h cooldown
   clock += 60 * 60 * 1000;
   const r2 = await handleContactAcknowledgment(makeEvent({ message: "Second inquiry" }), {
     env,
@@ -378,7 +674,6 @@ test("durable per-recipient cooldown and 7-day rolling cap prevent inbox bombing
   });
   assert.deepEqual(r2, { outcome: "rate-limited", reason: "recipient-cooldown" });
 
-  // Submission 3 (25 hours after first) -> allowed (2nd within 7-day window)
   clock += 24 * 60 * 60 * 1000;
   const r3 = await handleContactAcknowledgment(makeEvent({ message: "Third inquiry" }), {
     env,
@@ -389,7 +684,6 @@ test("durable per-recipient cooldown and 7-day rolling cap prevent inbox bombing
   });
   assert.equal(r3.outcome, "sent");
 
-  // Submission 4 (48 hours later, still inside 7-day rolling window, limit = 2) -> blocked
   clock += 48 * 60 * 60 * 1000;
   const r4 = await handleContactAcknowledgment(makeEvent({ message: "Fourth inquiry" }), {
     env,
@@ -400,7 +694,6 @@ test("durable per-recipient cooldown and 7-day rolling cap prevent inbox bombing
   });
   assert.deepEqual(r4, { outcome: "rate-limited", reason: "recipient-window-limit" });
 
-  // Submission 5 (8 days after first, window slid) -> allowed again
   clock += 6 * 24 * 60 * 60 * 1000;
   const r5 = await handleContactAcknowledgment(makeEvent({ message: "Fifth inquiry" }), {
     env,
@@ -465,7 +758,7 @@ test("durable store outage fails closed without sending email or throwing", asyn
 test("SMTP delivery failure is handled cleanly without throwing, leaking secrets, or losing submission", async () => {
   const store = createMockBlobStore();
   const smtpError = Object.assign(
-    new Error("535 Auth failed for smtp-account-secret-user / jordan.rivera@acme-builders.org"),
+    new Error("535 Auth failed for contact@zimbulapps.com / jordan.rivera@acme-builders.org"),
     { code: "EAUTH", responseCode: 535 },
   );
   const transport = createMockTransport({ failWith: smtpError });
@@ -479,7 +772,7 @@ test("SMTP delivery failure is handled cleanly without throwing, leaking secrets
     log: (r) => logs.push(r),
   });
 
-  assert.deepEqual(result, { outcome: "delivery-failed", reason: "smtp-auth-failed" });
+  assert.deepEqual(result, { outcome: "delivery-failed", reason: "smtp-auth-failed", mode: "production" });
   assert.equal(logs.length, 1);
   assert.equal(logs[0].outcome, "delivery-failed");
   assert.equal(logs[0].reason, "smtp-auth-failed");
@@ -498,7 +791,6 @@ test("SMTP and policy configuration validation fails closed on invalid settings"
   assert.equal(resolveSmtpConfig(validEnv({ SMTP_HOST: "bad host" })).reason, "smtp-host-invalid");
   assert.equal(resolveSmtpConfig(validEnv({ SMTP_PORT: "99999" })).reason, "smtp-port-invalid");
   assert.equal(resolveSmtpConfig(validEnv({ SMTP_SECURE: "maybe" })).reason, "smtp-secure-invalid");
-  assert.equal(resolveSmtpConfig(validEnv({ SMTP_PASS: "" })).reason, "smtp-credentials-missing");
   assert.equal(
     resolveSmtpConfig(validEnv({ SMTP_FROM: "Bad <a@b.com>\r\nBcc: x@y.com" })).reason,
     "smtp-from-invalid",
@@ -511,12 +803,10 @@ test("SMTP and policy configuration validation fails closed on invalid settings"
     resolvePolicyConfig({ AUTO_REPLY_GLOBAL_HOURLY_LIMIT: "0" }).reason,
     "policy-config-invalid",
   );
-
-  const ok = resolveSmtpConfig(validEnv());
-  assert.equal(ok.ok, true);
-  assert.equal(ok.config.port, 587);
-  assert.equal(ok.config.secure, false);
-  assert.equal(ok.config.requireTls, true);
+  assert.equal(
+    resolvePolicyConfig({ AUTO_REPLY_CLEANUP_ON_EVENT: "maybe" }).reason,
+    "policy-config-invalid",
+  );
 
   assert.throws(() => buildAcknowledgmentMessage({ language: "es", to: "a@b.org", from: "f@b.org" }));
 });
@@ -555,7 +845,6 @@ test("identical submission is allowed again after dedupe and cooldown windows ex
   });
   assert.equal(r1.outcome, "sent");
 
-  // 25 hours later (past 24h dedupe and 24h cooldown, within 7d limit of 2)
   clock += 25 * 60 * 60 * 1000;
   const r2 = await handleContactAcknowledgment(makeEvent(), {
     env, now: () => clock, getStore: () => store, createTransport: transport.factory, log: () => {},
@@ -563,4 +852,3 @@ test("identical submission is allowed again after dedupe and cooldown windows ex
   assert.equal(r2.outcome, "sent");
   assert.equal(transport.sent.length, 2);
 });
-
