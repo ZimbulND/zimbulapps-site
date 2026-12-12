@@ -1,11 +1,12 @@
-https://*.netlify.app/*
-  X-Robots-Tag: noindex, nofollow
-
 /thank-you/*
   X-Robots-Tag: noindex, nofollow
 
 /fr/thank-you/*
   X-Robots-Tag: noindex, nofollow
+
+/samples/*
+  Content-Type: application/pdf
+  X-Content-Type-Options: nosniff
 
 /job-profit-workbook/JobProfitWorkbookSetup.exe
   Content-Type: application/octet-stream
