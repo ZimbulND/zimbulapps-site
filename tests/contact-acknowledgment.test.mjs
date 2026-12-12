@@ -187,7 +187,9 @@ test("automatic replies are strictly disabled by default", async () => {
     });
     assert.equal(result.outcome, "disabled");
     assert.equal(transport.sent.length, 0);
-    assert.equal(logs.length, 0);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].outcome, "disabled");
+    assert.equal(logs[0].deployContext, "production");
   }
   assert.equal(isAutoReplyEnabled({}), false);
   assert.equal(isAutoReplyEnabled({ AUTO_REPLY_ENABLED: "true" }), true);
@@ -460,21 +462,23 @@ test("realistic Netlify FormSubmittedEvent fixtures match actual index.html and 
   const enHtml = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
   const frHtml = fs.readFileSync(path.join(REPO_ROOT, "fr", "index.html"), "utf8");
 
-  for (const field of ["form-name", "name", "email", "company", "industry", "locations", "employees", "priority", "message"]) {
+  for (const field of ["form-name", "contact-form-id", "name", "email", "company", "industry", "locations", "employees", "priority", "message"]) {
     assert.ok(enHtml.includes(`name="${field}"`), `English form missing field ${field}`);
     assert.ok(frHtml.includes(`name="${field}"`), `French form missing field ${field}`);
   }
-  assert.ok(enHtml.includes('value="contact"'));
-  assert.ok(frHtml.includes('value="contact-fr"'));
+  assert.ok(enHtml.includes('name="contact-form-id" value="contact"'));
+  assert.ok(frHtml.includes('name="contact-form-id" value="contact-fr"'));
 
   const store = createMockBlobStore();
   const transport = createMockTransport();
   const logs = [];
   const env = validProductionEnv();
 
+  // Representative live Netlify FormSubmittedEvent payloads omit the reserved "form-name"
+  // intake field from event.data and carry only non-reserved HTML fields such as contact-form-id.
   const enFixture = {
     data: {
-      "form-name": "contact",
+      "contact-form-id": "contact",
       name: "Morgan Ellis",
       email: "morgan.ellis@northstar-ops.org",
       company: "Northstar Operations",
@@ -496,7 +500,7 @@ test("realistic Netlify FormSubmittedEvent fixtures match actual index.html and 
 
   const frFixture = {
     data: {
-      "form-name": "contact-fr",
+      "contact-form-id": "contact-fr",
       name: "Camille Laurent",
       email: "CAMILLE.LAURENT@Atelier-Nord.fr ",
       company: "Atelier Nord SAS",
@@ -518,6 +522,8 @@ test("realistic Netlify FormSubmittedEvent fixtures match actual index.html and 
 
   assert.equal(transport.sent.length, 2);
   assert.equal(store.deleteCalls, 0);
+  assert.equal(logs[0].formIdSource, "contact-form-id");
+  assert.equal(logs[1].formIdSource, "contact-form-id");
   assert.equal(transport.sent[0].message.subject, TEMPLATES.en.subject);
   assert.equal(transport.sent[0].message.text, TEMPLATES.en.text);
   assert.equal(transport.sent[0].message.headers["Auto-Submitted"], "auto-replied");
@@ -868,4 +874,155 @@ test("identical submission is allowed again after dedupe and cooldown windows ex
   });
   assert.equal(r2.outcome, "sent");
   assert.equal(transport.sent.length, 2);
+});
+
+function validControlledTestEnv(overrides = {}) {
+  return validProductionEnv({
+    CONTEXT: "deploy-preview",
+    AUTO_REPLY_MODE: "controlled-test",
+    AUTO_REPLY_TEST_RECIPIENTS: "owner-test@example.org",
+    ...overrides,
+  });
+}
+
+test("reproduces live Netlify FormSubmittedEvent missing form-name failure and fails closed with privacy-safe diagnostics", async () => {
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+  const env = validControlledTestEnv();
+
+  // Representative sanitized payload when Netlify strips form-name and no contact-form-id exists.
+  const strippedEvent = {
+    data: {
+      name: "Jordan Rivera",
+      email: "owner-test@example.org",
+      message: "Confidential operational details that must never appear in logs.",
+      "weird key with spaces": "ignored-key",
+    },
+  };
+
+  const res = await handleContactAcknowledgment(strippedEvent, {
+    env,
+    now: () => Date.UTC(2026, 11, 11, 23, 52, 31),
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: (r) => logs.push(r),
+  });
+
+  assert.deepEqual(res, { outcome: "ignored", reason: "unsupported-form" });
+  assert.equal(transport.sent.length, 0);
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].outcome, "ignored");
+  assert.equal(logs[0].reason, "unsupported-form");
+  assert.equal(logs[0].form, "missing");
+  assert.equal(logs[0].formIdSource, "none");
+  assert.deepEqual(logs[0].dataKeys, ["email", "message", "name"]);
+  assertNoSensitiveData(logs, store, [
+    "Jordan Rivera",
+    "owner-test@example.org",
+    "Confidential operational details",
+    "ignored-key",
+    env.SMTP_PASS,
+  ]);
+});
+
+test("conflicting form identifiers fail closed without sending", async () => {
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+  const env = validControlledTestEnv();
+
+  const conflictingEvent = {
+    data: {
+      "contact-form-id": "contact",
+      "form-name": "contact-fr",
+      name: "Test User",
+      email: "owner-test@example.org",
+      message: "Conflicting form identifier test.",
+    },
+  };
+
+  const res = await handleContactAcknowledgment(conflictingEvent, {
+    env,
+    now: () => Date.UTC(2026, 11, 11, 23, 55, 0),
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: (r) => logs.push(r),
+  });
+
+  assert.deepEqual(res, { outcome: "ignored", reason: "conflicting-form-id" });
+  assert.equal(transport.sent.length, 0);
+  assert.equal(logs[0].form, "conflict");
+  assert.equal(logs[0].formIdSource, "conflict");
+});
+
+test("disabled mode emits privacy-safe diagnostic outcome and controlled-test allowlist + dedupe work via contact-form-id", async () => {
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+
+  // 1. Disabled mode emits privacy-safe outcome with deployContext only
+  const disabledRes = await handleContactAcknowledgment(
+    {
+      data: {
+        "contact-form-id": "contact",
+        name: "Private Name",
+        email: "owner-test@example.org",
+        message: "Secret message text",
+      },
+    },
+    {
+      env: { ...validControlledTestEnv(), AUTO_REPLY_ENABLED: "false", CONTEXT: "deploy-preview" },
+      now: () => Date.UTC(2026, 11, 11, 23, 0, 0),
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: (r) => logs.push(r),
+    },
+  );
+  assert.deepEqual(disabledRes, { outcome: "disabled" });
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].outcome, "disabled");
+  assert.equal(logs[0].deployContext, "deploy-preview");
+  assertNoSensitiveData(logs, store, ["Private Name", "owner-test@example.org", "Secret message text"]);
+
+  // 2. Enabled controlled-test via contact-form-id (without form-name): allowlist + dedupe + cooldown intact
+  const env = validControlledTestEnv();
+  const baseEvent = {
+    data: {
+      "contact-form-id": "contact-fr",
+      name: "Owner Preview",
+      email: "owner-test@example.org",
+      message: "Test preview controlled send.",
+    },
+  };
+  const blockedRes = await handleContactAcknowledgment(
+    { data: { ...baseEvent.data, email: "not-allowed@example.org" } },
+    {
+      env,
+      now: () => Date.UTC(2026, 11, 12, 0, 0, 0),
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: (r) => logs.push(r),
+    },
+  );
+  assert.deepEqual(blockedRes, { outcome: "blocked", reason: "controlled-test-recipient-not-allowed" });
+
+  const sentRes = await handleContactAcknowledgment(baseEvent, {
+    env,
+    now: () => Date.UTC(2026, 11, 12, 0, 1, 0),
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: (r) => logs.push(r),
+  });
+  assert.deepEqual(sentRes, { outcome: "sent", language: "fr", mode: "controlled-test" });
+
+  const dupRes = await handleContactAcknowledgment(baseEvent, {
+    env,
+    now: () => Date.UTC(2026, 11, 12, 0, 2, 0),
+    getStore: () => store,
+    createTransport: transport.factory,
+    log: (r) => logs.push(r),
+  });
+  assert.deepEqual(dupRes, { outcome: "duplicate", reason: "duplicate-submission" });
+  assert.equal(transport.sent.length, 1);
 });

@@ -468,27 +468,65 @@ export function resolvePolicyConfig(env = process.env) {
   };
 }
 
+const SAFE_DIAGNOSTIC_KEY_RE = /^[a-zA-Z0-9_-]{1,32}$/;
+
+function summarizeDataKeys(data) {
+  if (!data || typeof data !== "object") return [];
+  return Object.keys(data)
+    .filter((key) => SAFE_DIAGNOSTIC_KEY_RE.test(key))
+    .sort()
+    .slice(0, 16);
+}
+
 export function extractSubmission(event) {
   if (!event || typeof event !== "object" || !event.data || typeof event.data !== "object") {
     return { ok: false, reason: "malformed-event" };
   }
   const data = event.data;
-  const rawFormName = typeof data["form-name"] === "string"
-    ? data["form-name"].trim()
-    : typeof data.form_name === "string"
-      ? data.form_name.trim()
-      : typeof event.formName === "string"
-        ? event.formName.trim()
-        : "";
+  const dataKeys = summarizeDataKeys(data);
+
+  // Netlify Forms v2 FormSubmittedEvent delivers only { data: Record<string, string> }
+  // and strips the reserved "form-name" intake field. Support our explicit non-reserved
+  // "contact-form-id" field first, while still accepting explicit form-name/formName
+  // metadata and failing closed on missing, unknown, or conflicting identifiers.
+  const candidates = [
+    ["contact-form-id", data["contact-form-id"]],
+    ["form-name", data["form-name"]],
+    ["form_name", data.form_name],
+    ["event.formName", event.formName],
+    ["event.form_name", event.form_name],
+  ]
+    .filter(([, val]) => typeof val === "string" && val.trim().length > 0)
+    .map(([source, val]) => [source, val.trim()]);
+
+  const distinctValues = new Set(candidates.map(([, val]) => val));
+  if (distinctValues.size > 1) {
+    return {
+      ok: false,
+      reason: "conflicting-form-id",
+      form: "conflict",
+      formIdSource: "conflict",
+      dataKeys,
+    };
+  }
+
+  const formIdSource = candidates.length > 0 ? candidates[0][0] : "none";
+  const rawFormName = candidates.length > 0 ? candidates[0][1] : "";
 
   const language = ALLOWED_FORMS[rawFormName];
   if (!language) {
-    return { ok: false, reason: "unsupported-form", form: rawFormName ? "unknown" : "missing" };
+    return {
+      ok: false,
+      reason: "unsupported-form",
+      form: rawFormName ? "unknown" : "missing",
+      formIdSource,
+      dataKeys,
+    };
   }
 
   const honeypot = typeof data["bot-field"] === "string" ? data["bot-field"].trim() : "";
   if (honeypot.length > 0) {
-    return { ok: false, reason: "bot-honeypot", form: rawFormName, language };
+    return { ok: false, reason: "bot-honeypot", form: rawFormName, language, formIdSource };
   }
 
   const rawEmail = typeof data.email === "string" ? data.email : "";
@@ -497,10 +535,10 @@ export function extractSubmission(event) {
   const rawCompany = typeof data.company === "string" ? data.company.trim() : "";
 
   if (!rawEmail.trim()) {
-    return { ok: false, reason: "missing-email", form: rawFormName, language };
+    return { ok: false, reason: "missing-email", form: rawFormName, language, formIdSource };
   }
   if (!rawMessage) {
-    return { ok: false, reason: "missing-message", form: rawFormName, language };
+    return { ok: false, reason: "missing-message", form: rawFormName, language, formIdSource };
   }
 
   const explicitSubmissionId =
@@ -514,6 +552,7 @@ export function extractSubmission(event) {
     ok: true,
     submission: {
       formName: rawFormName,
+      formIdSource,
       language,
       rawEmail,
       messageNormalized: rawMessage.replace(/\s+/g, " "),
@@ -849,6 +888,10 @@ export async function handleContactAcknowledgment(event, deps = {}) {
   };
 
   if (!isAutoReplyEnabled(env)) {
+    const deployContext = typeof env?.CONTEXT === "string" && env.CONTEXT.trim()
+      ? env.CONTEXT.trim()
+      : "unset";
+    emit({ outcome: "disabled", deployContext });
     return { outcome: "disabled" };
   }
 
@@ -859,6 +902,8 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       reason: extracted.reason,
       ...(extracted.form ? { form: extracted.form } : {}),
       ...(extracted.language ? { language: extracted.language } : {}),
+      ...(extracted.formIdSource ? { formIdSource: extracted.formIdSource } : {}),
+      ...(Array.isArray(extracted.dataKeys) ? { dataKeys: extracted.dataKeys } : {}),
     });
     return { outcome: "ignored", reason: extracted.reason };
   }
@@ -937,6 +982,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
   const logMeta = {
     mode: policy.mode,
     form: submission.formName,
+    formIdSource: submission.formIdSource,
     language: submission.language,
     recipientHashPrefix: recipientHash.slice(0, 12),
     submissionHashPrefix: (explicitIdHash || fingerprintHash).slice(0, 12),
