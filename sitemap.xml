@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:xhtml="http://www.w3.org/1999/xhtml">
+  <url>
+    <loc>https://zimbulapps.com/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/fr/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/services/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/services/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/services/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/services/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/fr/services/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/services/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/services/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/services/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/assessment/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/assessment/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/assessment/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/assessment/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/fr/assessment/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/assessment/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/assessment/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/assessment/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/privacy/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/privacy/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/privacy/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/privacy/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/fr/privacy/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://zimbulapps.com/privacy/" />
+    <xhtml:link rel="alternate" hreflang="fr" href="https://zimbulapps.com/fr/privacy/" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://zimbulapps.com/privacy/" />
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/job-profit-workbook/</loc>
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/terms/</loc>
+  </url>
+  <url>
+    <loc>https://zimbulapps.com/refund-policy/</loc>
+  </url>
+</urlset>

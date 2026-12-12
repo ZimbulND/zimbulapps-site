@@ -12,7 +12,7 @@ document.getElementById("report-date").textContent=new Intl.DateTimeFormat(fr?"f
 const low=known.filter(x=>Number(x.v)<3).sort((a,b)=>Number(a.v)-Number(b.v)).slice(0,3);
 const priority=document.getElementById("priority");
 priority.replaceChildren();
-const recommendations=low.length?low.map(x=>tips[x.i]):[fr?"Vérifiez les éléments disponibles et clarifiez les réponses incertaines avant de conclure.":"Review evidence and clarify unknown answers before drawing conclusions."];
+const recommendations=low.length?low.map(x=>tips[x.i]):(known.length===10?[fr?"Vos réponses indiquent des pratiques déclarées solides dans les dix domaines. Envisagez une revue indépendante pour vérifier les preuves, maintenir la régularité et cibler les prochaines améliorations à forte valeur.":"Your responses indicate strong reported practices across all ten areas. Consider an independent review to verify evidence, sustain consistency, and identify high-value next improvements."]:[fr?"Les pratiques déclarées sont solides dans les domaines évalués ; clarifiez les réponses incertaines et vérifiez les preuves avant de conclure.":"Reported practices are strong in assessed areas; clarify unknown answers and verify evidence before drawing conclusions."]);
 for(const recommendation of recommendations){const li=document.createElement("li");li.textContent=recommendation;priority.appendChild(li);}
 const scoreMeter=document.getElementById("score-meter");
 scoreMeter.hidden=score===null;
