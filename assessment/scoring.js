@@ -1,0 +1,22 @@
+"use strict";
+const form=document.getElementById("assessment");
+const fr=document.documentElement.lang==="fr";
+const tips=fr?["Définissez quelques indicateurs de performance et examinez-les régulièrement.","Documentez un processus récurrent et vérifiez son application.","Désignez un responsable pour chaque processus important.","Mesurez le travail répétitif avant de choisir une automatisation.","Recensez les outils d’IA et leurs usages autorisés.","Définissez une validation humaine pour les décisions importantes.","Exigez des preuves avant de valider les actions réalisées.","Standardisez un processus avant de le déployer.","Définissez les règles de traitement et d’accès aux données.","Mesurez les améliorations par rapport à une situation de référence."]:["Define a small set of performance indicators and review them regularly.","Document a recurring workflow and test consistency.","Assign accountable owners to important processes.","Measure repetitive work before choosing automation.","Create an inventory of AI tools and approved uses.","Define human approval for consequential decisions.","Require evidence before accepting completed actions.","Standardize a process before expanding it.","Define data handling and access rules.","Measure improvement against a baseline."];
+const results=document.getElementById("results");
+form.addEventListener("change",()=>{results.hidden=true;});
+form.addEventListener("submit",event=>{event.preventDefault();const known=tips.map((_,i)=>({v:document.getElementById("q"+i).value,i})).filter(x=>["0","1","2","3","4"].includes(x.v));const score=known.length>=6?Math.round(known.reduce((s,x)=>s+Number(x.v),0)/(known.length*4)*100):null;
+document.getElementById("score").textContent=score===null?(fr?"Informations insuffisantes : au moins six réponses évaluables sont nécessaires.":"Insufficient information: at least six assessable answers are required."):score+"/100";
+document.getElementById("coverage").textContent=(known.length*10)+"% ("+known.length+"/10)";
+const warning=document.getElementById("coverage-warning");warning.hidden=known.length===10;warning.textContent=fr?"Résultat partiel : certaines pratiques restent non évaluées.":"Partial result: some practices remain unassessed.";
+document.getElementById("report-date").textContent=new Intl.DateTimeFormat(fr?"fr-FR":"en-US",{dateStyle:"long"}).format(new Date());
+const low=known.filter(x=>Number(x.v)<3).sort((a,b)=>Number(a.v)-Number(b.v)).slice(0,3);
+const priority=document.getElementById("priority");
+priority.replaceChildren();
+const recommendations=low.length?low.map(x=>tips[x.i]):[fr?"Vérifiez les éléments disponibles et clarifiez les réponses incertaines avant de conclure.":"Review evidence and clarify unknown answers before drawing conclusions."];
+for(const recommendation of recommendations){const li=document.createElement("li");li.textContent=recommendation;priority.appendChild(li);}
+const scoreMeter=document.getElementById("score-meter");
+scoreMeter.hidden=score===null;
+scoreMeter.value=score===null?0:score;
+document.getElementById("coverage-meter").value=known.length*10;
+results.hidden=false;results.focus();});
+document.getElementById("print-results").addEventListener("click",()=>{if(!results.hidden)window.print();});
