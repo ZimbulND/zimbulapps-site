@@ -341,7 +341,39 @@ export function resolveSmtpConfig(env = process.env) {
   };
 }
 
-export function resolvePolicyConfig(env = process.env) {
+export function resolveDeployContext(env = process.env, runtimeEnv = null) {
+  let netlifyEnvContext = "";
+  if (runtimeEnv && typeof runtimeEnv.get === "function") {
+    try {
+      const val = runtimeEnv.get("CONTEXT");
+      if (typeof val === "string") netlifyEnvContext = val.trim();
+    } catch {
+      return { ok: false, reason: "deploy-context-read-error" };
+    }
+  }
+  const processEnvContext = typeof env?.CONTEXT === "string" ? env.CONTEXT.trim() : "";
+
+  if (netlifyEnvContext && processEnvContext && netlifyEnvContext !== processEnvContext) {
+    return {
+      ok: false,
+      reason: "deploy-context-conflict",
+      deployContext: "conflict",
+      source: "conflict",
+    };
+  }
+  if (netlifyEnvContext && processEnvContext) {
+    return { ok: true, deployContext: netlifyEnvContext, source: "both-agree" };
+  }
+  if (netlifyEnvContext) {
+    return { ok: true, deployContext: netlifyEnvContext, source: "netlify-env" };
+  }
+  if (processEnvContext) {
+    return { ok: true, deployContext: processEnvContext, source: "process-env" };
+  }
+  return { ok: true, deployContext: "", source: "unset" };
+}
+
+export function resolvePolicyConfig(env = process.env, { runtimeEnv = null } = {}) {
   const rawMode = env?.AUTO_REPLY_MODE;
   // Default to fail-closed controlled-test mode so previews cannot accidentally send broadly.
   const mode = rawMode === undefined || rawMode === "" ? "controlled-test" : String(rawMode).trim();
@@ -350,10 +382,24 @@ export function resolvePolicyConfig(env = process.env) {
   }
 
   // Prevent Deploy Previews, branch deploys, local dev, or unset contexts from entering production mode.
-  const deployContext = typeof env?.CONTEXT === "string" ? env.CONTEXT.trim() : "";
-  if (mode === "production" && deployContext !== "production") {
+  const contextInfo = resolveDeployContext(env, runtimeEnv);
+  if (!contextInfo.ok) {
+    return { ok: false, reason: contextInfo.reason };
+  }
+  if (mode === "production" && contextInfo.deployContext !== "production") {
     return { ok: false, reason: "production-mode-requires-production-context" };
   }
+
+  const requirePlatformFormIdRaw = env?.AUTO_REPLY_REQUIRE_PLATFORM_FORM_ID;
+  if (
+    requirePlatformFormIdRaw !== undefined &&
+    requirePlatformFormIdRaw !== "" &&
+    requirePlatformFormIdRaw !== "true" &&
+    requirePlatformFormIdRaw !== "false"
+  ) {
+    return { ok: false, reason: "policy-config-invalid" };
+  }
+  const requirePlatformFormId = requirePlatformFormIdRaw === "true";
 
   const dedupeWindowMs = parsePositiveInt(
     env?.AUTO_REPLY_DEDUPE_WINDOW_MS,
@@ -453,6 +499,9 @@ export function resolvePolicyConfig(env = process.env) {
     ok: true,
     policy: {
       mode,
+      deployContext: contextInfo.deployContext || "unset",
+      deployContextSource: contextInfo.source,
+      requirePlatformFormId,
       testRecipients,
       dedupeWindowMs,
       recipientCooldownMs,
@@ -478,40 +527,68 @@ function summarizeDataKeys(data) {
     .slice(0, 16);
 }
 
-export function extractSubmission(event) {
+export function extractSubmission(event, { requirePlatformFormId = false } = {}) {
   if (!event || typeof event !== "object" || !event.data || typeof event.data !== "object") {
     return { ok: false, reason: "malformed-event" };
   }
   const data = event.data;
   const dataKeys = summarizeDataKeys(data);
 
-  // Netlify Forms v2 FormSubmittedEvent delivers only { data: Record<string, string> }
-  // and strips the reserved "form-name" intake field. Support our explicit non-reserved
-  // "contact-form-id" field first, while still accepting explicit form-name/formName
-  // metadata and failing closed on missing, unknown, or conflicting identifiers.
-  const candidates = [
-    ["contact-form-id", data["contact-form-id"]],
-    ["form-name", data["form-name"]],
-    ["form_name", data.form_name],
+  // Separate platform-provided metadata (when available) from the browser-supplied hidden
+  // contact-form-id field. Netlify Forms v2 FormSubmittedEvent currently delivers only
+  // { data: Record<string, string> } and strips the reserved "form-name" field.
+  // Never treat contact-form-id as platform-authoritative; fail closed on any conflict or
+  // when requirePlatformFormId is enabled and platform metadata is absent.
+  const platformCandidates = [
     ["event.formName", event.formName],
     ["event.form_name", event.form_name],
+    ["event.payload.form_name", event.payload?.form_name],
+    ["form-name", data["form-name"]],
+    ["form_name", data.form_name],
   ]
     .filter(([, val]) => typeof val === "string" && val.trim().length > 0)
     .map(([source, val]) => [source, val.trim()]);
 
-  const distinctValues = new Set(candidates.map(([, val]) => val));
+  const browserCandidates = [["contact-form-id", data["contact-form-id"]]]
+    .filter(([, val]) => typeof val === "string" && val.trim().length > 0)
+    .map(([source, val]) => [source, val.trim()]);
+
+  const allCandidates = [...platformCandidates, ...browserCandidates];
+  const distinctValues = new Set(allCandidates.map(([, val]) => val));
   if (distinctValues.size > 1) {
     return {
       ok: false,
       reason: "conflicting-form-id",
       form: "conflict",
       formIdSource: "conflict",
+      formIdTrust: "conflict",
       dataKeys,
     };
   }
 
-  const formIdSource = candidates.length > 0 ? candidates[0][0] : "none";
-  const rawFormName = candidates.length > 0 ? candidates[0][1] : "";
+  const hasPlatformId = platformCandidates.length > 0;
+  if (requirePlatformFormId && !hasPlatformId) {
+    return {
+      ok: false,
+      reason: "platform-form-id-required",
+      form: browserCandidates.length > 0 ? "unverified-browser-field" : "missing",
+      formIdSource: browserCandidates.length > 0 ? "contact-form-id" : "none",
+      formIdTrust: browserCandidates.length > 0 ? "browser-field" : "none",
+      dataKeys,
+    };
+  }
+
+  const formIdSource = hasPlatformId
+    ? platformCandidates[0][0]
+    : browserCandidates.length > 0
+      ? browserCandidates[0][0]
+      : "none";
+  const formIdTrust = hasPlatformId
+    ? "platform"
+    : browserCandidates.length > 0
+      ? "browser-field"
+      : "none";
+  const rawFormName = allCandidates.length > 0 ? allCandidates[0][1] : "";
 
   const language = ALLOWED_FORMS[rawFormName];
   if (!language) {
@@ -520,13 +597,14 @@ export function extractSubmission(event) {
       reason: "unsupported-form",
       form: rawFormName ? "unknown" : "missing",
       formIdSource,
+      formIdTrust,
       dataKeys,
     };
   }
 
   const honeypot = typeof data["bot-field"] === "string" ? data["bot-field"].trim() : "";
   if (honeypot.length > 0) {
-    return { ok: false, reason: "bot-honeypot", form: rawFormName, language, formIdSource };
+    return { ok: false, reason: "bot-honeypot", form: rawFormName, language, formIdSource, formIdTrust };
   }
 
   const rawEmail = typeof data.email === "string" ? data.email : "";
@@ -534,11 +612,14 @@ export function extractSubmission(event) {
   const rawName = typeof data.name === "string" ? data.name.trim() : "";
   const rawCompany = typeof data.company === "string" ? data.company.trim() : "";
 
+  if (!rawName) {
+    return { ok: false, reason: "missing-name", form: rawFormName, language, formIdSource, formIdTrust };
+  }
   if (!rawEmail.trim()) {
-    return { ok: false, reason: "missing-email", form: rawFormName, language, formIdSource };
+    return { ok: false, reason: "missing-email", form: rawFormName, language, formIdSource, formIdTrust };
   }
   if (!rawMessage) {
-    return { ok: false, reason: "missing-message", form: rawFormName, language, formIdSource };
+    return { ok: false, reason: "missing-message", form: rawFormName, language, formIdSource, formIdTrust };
   }
 
   const explicitSubmissionId =
@@ -553,6 +634,7 @@ export function extractSubmission(event) {
     submission: {
       formName: rawFormName,
       formIdSource,
+      formIdTrust,
       language,
       rawEmail,
       messageNormalized: rawMessage.replace(/\s+/g, " "),
@@ -675,9 +757,15 @@ export function isRecordSafeToDelete(key, data, nowMs, policy) {
   return false;
 }
 
+function hasValidEtag(record) {
+  return typeof record?.etag === "string" && record.etag.trim().length > 0;
+}
+
 // Explicit operator maintenance utility only — NEVER invoked inline during formSubmitted.
 // Because @netlify/blobs delete(key) lacks an atomic ETag condition, physical deletion requires
 // explicit operator approval during a quiesced window (AUTO_REPLY_ENABLED=false).
+// Supports dryRun, per-prefix fair scan budgeting (preventing prefix starvation), and cursor
+// pagination so bounded maintenance runs can resume cleanly across pages.
 export async function cleanupExpiredRecords(
   store,
   {
@@ -685,6 +773,8 @@ export async function cleanupExpiredRecords(
     policy,
     operatorApprovedQuiesced = false,
     allowMutableKeyDeletion = false,
+    dryRun = false,
+    cursors = {},
     maxScan = policy?.cleanupMaxScan ?? DEFAULTS.cleanupMaxScan,
     maxDeletes = policy?.cleanupMaxDeletes ?? DEFAULTS.cleanupMaxDeletes,
   } = {},
@@ -693,10 +783,15 @@ export async function cleanupExpiredRecords(
     return {
       ok: false,
       reason: "operator-quiescence-approval-required",
+      dryRun: Boolean(dryRun),
       scanned: 0,
+      eligible: 0,
       deleted: 0,
       skippedActive: 0,
       errors: 0,
+      hasMore: false,
+      nextCursors: {},
+      byPrefix: {},
     };
   }
   if (
@@ -708,50 +803,112 @@ export async function cleanupExpiredRecords(
     return {
       ok: false,
       reason: "cleanup-unsupported",
+      dryRun: Boolean(dryRun),
       scanned: 0,
+      eligible: 0,
       deleted: 0,
       skippedActive: 0,
       errors: 0,
+      hasMore: false,
+      nextCursors: {},
+      byPrefix: {},
     };
   }
 
   const prefixes = allowMutableKeyDeletion === true ? CLEANUP_PREFIXES : ["global/"];
+  const baseShare = Math.max(1, Math.floor(maxScan / prefixes.length));
+  let remainder = Math.max(0, maxScan - baseShare * prefixes.length);
+
   let scanned = 0;
+  let eligible = 0;
   let deleted = 0;
   let skippedActive = 0;
   let errors = 0;
+  let hasMore = false;
+  const nextCursors = {};
+  const byPrefix = {};
 
   for (const prefix of prefixes) {
-    if (scanned >= maxScan || deleted >= maxDeletes) break;
-    let listed;
-    try {
-      listed = await store.list({ prefix });
-    } catch {
-      errors += 1;
+    const stats = { scanned: 0, eligible: 0, deleted: 0, skippedActive: 0, errors: 0, nextCursor: null };
+    byPrefix[prefix] = stats;
+
+    if (scanned >= maxScan || (!dryRun && deleted >= maxDeletes)) {
+      hasMore = true;
       continue;
     }
+
+    const prefixBudget = Math.min(maxScan - scanned, baseShare + (remainder > 0 ? 1 : 0));
+    if (remainder > 0) remainder -= 1;
+
+    let listed;
+    try {
+      const listOpts = { prefix };
+      if (typeof cursors?.[prefix] === "string" && cursors[prefix]) {
+        listOpts.cursor = cursors[prefix];
+      }
+      listed = await store.list(listOpts);
+    } catch {
+      errors += 1;
+      stats.errors += 1;
+      continue;
+    }
+
     const blobs = Array.isArray(listed?.blobs) ? listed.blobs : [];
-    for (const entry of blobs) {
-      if (scanned >= maxScan || deleted >= maxDeletes) break;
-      const key = entry?.key;
+    const listNextCursor = typeof listed?.nextCursor === "string" && listed.nextCursor
+      ? listed.nextCursor
+      : null;
+
+    let processedInPrefix = 0;
+    for (let idx = 0; idx < blobs.length; idx += 1) {
+      if (processedInPrefix >= prefixBudget || scanned >= maxScan || (!dryRun && deleted >= maxDeletes)) {
+        hasMore = true;
+        break;
+      }
+      const key = blobs[idx]?.key;
       if (typeof key !== "string" || !key.startsWith(prefix)) continue;
+      processedInPrefix += 1;
       scanned += 1;
+      stats.scanned += 1;
       try {
         const record = await store.getWithMetadata(key);
         if (!record || !record.data) continue;
         if (isRecordSafeToDelete(key, record.data, nowMs, policy)) {
-          await store.delete(key);
-          deleted += 1;
+          eligible += 1;
+          stats.eligible += 1;
+          if (!dryRun) {
+            await store.delete(key);
+            deleted += 1;
+            stats.deleted += 1;
+          }
         } else {
           skippedActive += 1;
+          stats.skippedActive += 1;
         }
       } catch {
         errors += 1;
+        stats.errors += 1;
       }
+    }
+
+    if (listNextCursor) {
+      stats.nextCursor = listNextCursor;
+      nextCursors[prefix] = listNextCursor;
+      hasMore = true;
     }
   }
 
-  return { ok: errors === 0, scanned, deleted, skippedActive, errors };
+  return {
+    ok: errors === 0,
+    dryRun: Boolean(dryRun),
+    scanned,
+    eligible,
+    deleted,
+    skippedActive,
+    errors,
+    hasMore,
+    nextCursors,
+    byPrefix,
+  };
 }
 
 async function claimSubmissionKey(store, key, nowMs, policy, maxAttempts) {
@@ -772,6 +929,9 @@ async function claimSubmissionKey(store, key, nowMs, policy, maxAttempts) {
     const recordedAt = Number(existing.data.claimedAt || existing.data.updatedAt || 0);
     if (nowMs - recordedAt < policy.dedupeWindowMs) {
       return { ok: true, claimed: false, reason: "duplicate-submission" };
+    }
+    if (!hasValidEtag(existing)) {
+      return { ok: false, reason: "store-missing-etag" };
     }
     const replaced = await store.setJSON(key, initialRecord, {
       onlyIfMatch: existing.etag,
@@ -804,6 +964,10 @@ async function reserveRecipientSlot(store, recipientHash, nowMs, policy, maxAtte
       return { ok: true, allowed: false, reason: "recipient-window-limit" };
     }
 
+    if (existing && !hasValidEtag(existing)) {
+      return { ok: false, reason: "store-missing-etag" };
+    }
+
     const expiresAt = nowMs + activeHorizon + policy.retentionGraceMs;
     const nextRecord = {
       timestamps: [...prevTimestamps, nowMs],
@@ -833,6 +997,9 @@ async function reserveGlobalHourlySlot(store, nowMs, policy, maxAttempts) {
       : 0;
     if (count >= policy.globalHourlyLimit) {
       return { ok: true, allowed: false, reason: "global-hourly-limit" };
+    }
+    if (existing && !hasValidEtag(existing)) {
+      return { ok: false, reason: "store-missing-etag" };
     }
     const nextRecord = { count: count + 1, updatedAt: nowMs, expiresAt };
     const write = existing
@@ -868,6 +1035,7 @@ async function finalizeClaimKeys(store, claimedKeys, status, nowMs, policy, erro
 
 export async function handleContactAcknowledgment(event, deps = {}) {
   const env = deps.env ?? process.env;
+  const runtimeEnv = deps.runtimeEnv ?? null;
   const now = deps.now ?? (() => Date.now());
   const log = deps.log ?? ((entry) => console.info(JSON.stringify(entry)));
   const getStoreFn = deps.getStore;
@@ -887,15 +1055,19 @@ export async function handleContactAcknowledgment(event, deps = {}) {
     return record;
   };
 
+  const contextInfo = resolveDeployContext(env, runtimeEnv);
+
   if (!isAutoReplyEnabled(env)) {
-    const deployContext = typeof env?.CONTEXT === "string" && env.CONTEXT.trim()
-      ? env.CONTEXT.trim()
-      : "unset";
-    emit({ outcome: "disabled", deployContext });
+    emit({
+      outcome: "disabled",
+      deployContext: contextInfo.ok ? contextInfo.deployContext || "unset" : contextInfo.reason,
+      deployContextSource: contextInfo.source ?? "error",
+    });
     return { outcome: "disabled" };
   }
 
-  const extracted = extractSubmission(event);
+  const requirePlatformFormId = env?.AUTO_REPLY_REQUIRE_PLATFORM_FORM_ID === "true";
+  const extracted = extractSubmission(event, { requirePlatformFormId });
   if (!extracted.ok) {
     emit({
       outcome: "ignored",
@@ -903,6 +1075,7 @@ export async function handleContactAcknowledgment(event, deps = {}) {
       ...(extracted.form ? { form: extracted.form } : {}),
       ...(extracted.language ? { language: extracted.language } : {}),
       ...(extracted.formIdSource ? { formIdSource: extracted.formIdSource } : {}),
+      ...(extracted.formIdTrust ? { formIdTrust: extracted.formIdTrust } : {}),
       ...(Array.isArray(extracted.dataKeys) ? { dataKeys: extracted.dataKeys } : {}),
     });
     return { outcome: "ignored", reason: extracted.reason };
@@ -910,11 +1083,13 @@ export async function handleContactAcknowledgment(event, deps = {}) {
 
   const { submission } = extracted;
 
-  const policyResult = resolvePolicyConfig(env);
+  const policyResult = resolvePolicyConfig(env, { runtimeEnv });
   if (!policyResult.ok) {
     emit({
       outcome: "config-error",
       reason: policyResult.reason,
+      deployContext: contextInfo.ok ? contextInfo.deployContext || "unset" : contextInfo.reason,
+      deployContextSource: contextInfo.source ?? "error",
       form: submission.formName,
       language: submission.language,
     });
@@ -981,8 +1156,11 @@ export async function handleContactAcknowledgment(event, deps = {}) {
 
   const logMeta = {
     mode: policy.mode,
+    deployContext: policy.deployContext,
+    deployContextSource: policy.deployContextSource,
     form: submission.formName,
     formIdSource: submission.formIdSource,
+    formIdTrust: submission.formIdTrust,
     language: submission.language,
     recipientHashPrefix: recipientHash.slice(0, 12),
     submissionHashPrefix: (explicitIdHash || fingerprintHash).slice(0, 12),

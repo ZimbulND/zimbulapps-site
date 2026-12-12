@@ -9,9 +9,11 @@ import {
   TEMPLATES,
   buildAcknowledgmentMessage,
   cleanupExpiredRecords,
+  extractSubmission,
   handleContactAcknowledgment,
   isAutoReplyEnabled,
   isRecordSafeToDelete,
+  resolveDeployContext,
   resolvePolicyConfig,
   resolveSmtpConfig,
   validateRecipientEmail,
@@ -417,10 +419,15 @@ test("explicit quiesced maintenance cleanup requires operator approval and prote
   assert.deepEqual(denied, {
     ok: false,
     reason: "operator-quiescence-approval-required",
+    dryRun: false,
     scanned: 0,
+    eligible: 0,
     deleted: 0,
     skippedActive: 0,
     errors: 0,
+    hasMore: false,
+    nextCursors: {},
+    byPrefix: {},
   });
   assert.equal(store.deleteCalls, 0);
 
@@ -1025,4 +1032,230 @@ test("disabled mode emits privacy-safe diagnostic outcome and controlled-test al
   });
   assert.deepEqual(dupRes, { outcome: "duplicate", reason: "duplicate-submission" });
   assert.equal(transport.sent.length, 1);
+});
+
+test("F2: separates platform vs browser-field form identification, supports requirePlatformFormId, and requires name", async () => {
+  // Browser-supplied contact-form-id is explicitly marked as browser-field (not platform-authoritative)
+  const browserOnly = extractSubmission({
+    data: { "contact-form-id": "contact", name: "Alex", email: "alex@example.org", message: "Hello" },
+  });
+  assert.equal(browserOnly.ok, true);
+  assert.equal(browserOnly.submission.formIdTrust, "browser-field");
+  assert.equal(browserOnly.submission.formIdSource, "contact-form-id");
+
+  // Platform metadata is marked as platform
+  const platformProvided = extractSubmission({
+    formName: "contact-fr",
+    data: { "contact-form-id": "contact-fr", name: "Alex", email: "alex@example.org", message: "Bonjour" },
+  });
+  assert.equal(platformProvided.ok, true);
+  assert.equal(platformProvided.submission.formIdTrust, "platform");
+
+  // When AUTO_REPLY_REQUIRE_PLATFORM_FORM_ID="true", browser-only contact-form-id fails closed
+  const store = createMockBlobStore();
+  const transport = createMockTransport();
+  const logs = [];
+  const strictRes = await handleContactAcknowledgment(
+    { data: { "contact-form-id": "contact", name: "Alex", email: "owner-test@example.org", message: "Hello" } },
+    {
+      env: validControlledTestEnv({ AUTO_REPLY_REQUIRE_PLATFORM_FORM_ID: "true" }),
+      now: () => Date.UTC(2026, 11, 12, 1, 0, 0),
+      getStore: () => store,
+      createTransport: transport.factory,
+      log: (r) => logs.push(r),
+    },
+  );
+  assert.deepEqual(strictRes, { outcome: "ignored", reason: "platform-form-id-required" });
+  assert.equal(logs[0].formIdTrust, "browser-field");
+  assert.equal(transport.sent.length, 0);
+
+  // Missing name fails closed
+  const noName = extractSubmission({
+    data: { "contact-form-id": "contact", name: "   ", email: "alex@example.org", message: "Hello" },
+  });
+  assert.equal(noName.ok, false);
+  assert.equal(noName.reason, "missing-name");
+});
+
+test("F3: fails closed on missing ETag across submission, recipient, and global CAS writes", async () => {
+  const t0 = Date.UTC(2026, 11, 12, 2, 0, 0);
+  const env = validControlledTestEnv();
+
+  // Helper store that returns null/empty/undefined etag for a specified target key prefix
+  function createMissingEtagStore(badPrefix, seedEntries) {
+    const map = new Map(seedEntries);
+    let unconditionalWrites = 0;
+    return {
+      get unconditionalWrites() { return unconditionalWrites; },
+      async getWithMetadata(key) {
+        const entry = map.get(key);
+        if (!entry) return null;
+        return {
+          data: structuredClone(entry.data),
+          etag: key.startsWith(badPrefix) ? "" : entry.etag,
+          metadata: {},
+        };
+      },
+      async setJSON(key, value, options = {}) {
+        if (!options.onlyIfNew && !options.onlyIfMatch) {
+          unconditionalWrites += 1;
+        }
+        if (options.onlyIfNew && map.has(key)) return { modified: false };
+        if (options.onlyIfMatch !== undefined) {
+          const ex = map.get(key);
+          if (!ex || ex.etag !== options.onlyIfMatch) return { modified: false };
+        }
+        map.set(key, { data: structuredClone(value), etag: "etag-ok" });
+        return { modified: true, etag: "etag-ok" };
+      },
+    };
+  }
+
+  // 1. Missing ETag on expired sub-fp/ claim replacement
+  const ev = { data: { "contact-form-id": "contact", name: "Owner", email: "owner-test@example.org", message: "ETag test 1" } };
+  const s1 = createMissingEtagStore("sub-fp/", []);
+  const transport1 = createMockTransport();
+  // Seed expired submission claim by running once at t0 - 30h, then corrupting etag via badPrefix
+  const seedStore = createMockBlobStore();
+  await handleContactAcknowledgment(ev, {
+    env, now: () => t0 - 30 * 60 * 60 * 1000, getStore: () => seedStore, createTransport: createMockTransport().factory, log: () => {},
+  });
+  const subFpKey = [...seedStore.map.keys()].find((k) => k.startsWith("sub-fp/"));
+  const rcptKey = [...seedStore.map.keys()].find((k) => k.startsWith("rcpt/"));
+  const globalKey = `global/${new Date(t0).toISOString().slice(0, 13)}`;
+
+  const badSubStore = createMissingEtagStore("sub-fp/", [[subFpKey, seedStore.map.get(subFpKey)]]);
+  const res1 = await handleContactAcknowledgment(ev, {
+    env, now: () => t0, getStore: () => badSubStore, createTransport: transport1.factory, log: () => {},
+  });
+  assert.deepEqual(res1, { outcome: "store-error", reason: "store-missing-etag" });
+  assert.equal(transport1.sent.length, 0);
+  assert.equal(badSubStore.unconditionalWrites, 0);
+
+  // 2. Missing ETag on existing rcpt/ record
+  const badRcptStore = createMissingEtagStore("rcpt/", [
+    [rcptKey, { data: { timestamps: [t0 - 30 * 60 * 60 * 1000], updatedAt: t0 - 30 * 60 * 60 * 1000, expiresAt: t0 + 1000 }, etag: "e1" }],
+  ]);
+  const transport2 = createMockTransport();
+  const res2 = await handleContactAcknowledgment(ev, {
+    env, now: () => t0, getStore: () => badRcptStore, createTransport: transport2.factory, log: () => {},
+  });
+  assert.deepEqual(res2, { outcome: "store-error", reason: "store-missing-etag" });
+  assert.equal(transport2.sent.length, 0);
+
+  // 3. Missing ETag on existing global/ hourly bucket
+  const badGlobalStore = createMissingEtagStore("global/", [
+    [globalKey, { data: { count: 1, updatedAt: t0 - 1000, expiresAt: t0 + 3600000 }, etag: "e2" }],
+  ]);
+  const transport3 = createMockTransport();
+  const res3 = await handleContactAcknowledgment(ev, {
+    env, now: () => t0, getStore: () => badGlobalStore, createTransport: transport3.factory, log: () => {},
+  });
+  assert.deepEqual(res3, { outcome: "store-error", reason: "store-missing-etag" });
+  assert.equal(transport3.sent.length, 0);
+});
+
+test("F4: bounded fair retention maintenance prevents prefix starvation, supports dryRun and cursor pagination", async () => {
+  const t0 = Date.UTC(2026, 11, 12, 12, 0, 0);
+  const old = t0 - 40 * 24 * 60 * 60 * 1000;
+  const policy = resolvePolicyConfig(validProductionEnv()).policy;
+
+  const entries = new Map();
+  // 10 active records in sub-id/ that would starve later prefixes without fair per-prefix budgeting
+  for (let i = 0; i < 10; i += 1) {
+    entries.set(`sub-id/active-${i}`, { data: { status: "sent", claimedAt: t0 - 1000, updatedAt: t0 - 1000, expiresAt: t0 + 86400000 }, etag: `e-${i}` });
+  }
+  entries.set("rcpt/expired-1", { data: { timestamps: [old], updatedAt: old, expiresAt: old + 1000 }, etag: "r1" });
+  entries.set("global/2026-10-01T00", { data: { count: 5, updatedAt: old, expiresAt: old + 1000 }, etag: "g1" });
+
+  let deleteCalls = 0;
+  const paginatedStore = {
+    async list({ prefix, cursor }) {
+      const all = [...entries.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const page = all.slice(start, start + 3);
+      const nextCursor = start + 3 < all.length ? String(start + 3) : undefined;
+      return { blobs: page.map((key) => ({ key })), ...(nextCursor ? { nextCursor } : {}) };
+    },
+    async getWithMetadata(key) { return entries.get(key) ?? null; },
+    async delete(key) { deleteCalls += 1; entries.delete(key); },
+  };
+
+  // Dry run with maxScan=8 fairly budgets across all 4 prefixes -> finds both expired rcpt/ and global/ without deleting
+  const dry = await cleanupExpiredRecords(paginatedStore, {
+    nowMs: t0,
+    policy,
+    operatorApprovedQuiesced: true,
+    allowMutableKeyDeletion: true,
+    dryRun: true,
+    maxScan: 8,
+    maxDeletes: 5,
+  });
+  assert.equal(dry.ok, true);
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.deleted, 0);
+  assert.equal(deleteCalls, 0);
+  assert.equal(dry.eligible, 2);
+  assert.equal(dry.byPrefix["rcpt/"].eligible, 1);
+  assert.equal(dry.byPrefix["global/"].eligible, 1);
+  assert.equal(dry.hasMore, true);
+  assert.equal(typeof dry.nextCursors["sub-id/"], "string");
+
+  // Non-dry-run deletes only the 2 expired records while skipping active sub-id/ records
+  const live = await cleanupExpiredRecords(paginatedStore, {
+    nowMs: t0,
+    policy,
+    operatorApprovedQuiesced: true,
+    allowMutableKeyDeletion: true,
+    dryRun: false,
+    maxScan: 8,
+    maxDeletes: 5,
+  });
+  assert.equal(live.ok, true);
+  assert.equal(live.deleted, 2);
+  assert.equal(entries.has("rcpt/expired-1"), false);
+  assert.equal(entries.has("global/2026-10-01T00"), false);
+  assert.equal(entries.has("sub-id/active-0"), true);
+});
+
+test("F5 & F7: EN/FR honeypot parity and accurate bilingual privacy policy disclosures", () => {
+  const enHtml = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
+  const frHtml = fs.readFileSync(path.join(REPO_ROOT, "fr", "index.html"), "utf8");
+  const enPrivacy = fs.readFileSync(path.join(REPO_ROOT, "privacy", "index.html"), "utf8");
+  const frPrivacy = fs.readFileSync(path.join(REPO_ROOT, "fr", "privacy", "index.html"), "utf8");
+
+  // F7: honeypot parity on both forms
+  assert.ok(enHtml.includes('netlify-honeypot="bot-field"'));
+  assert.ok(frHtml.includes('netlify-honeypot="bot-field"'));
+  assert.ok(enHtml.includes('name="bot-field"'));
+  assert.ok(frHtml.includes('name="bot-field"'));
+
+  // F5: EN privacy removes inaccurate phone claim on contact form and discloses SMTP + pseudonymous SHA-256 Blobs
+  assert.equal(enPrivacy.includes("name, company, email, phone, and message"), false);
+  assert.ok(enPrivacy.includes("SMTP"));
+  assert.ok(enPrivacy.includes("pseudonymous SHA-256"));
+  assert.ok(enPrivacy.includes("Netlify Blobs"));
+
+  // F5: FR privacy discloses SMTP + pseudonymous SHA-256 Blobs
+  assert.ok(frPrivacy.includes("SMTP"));
+  assert.ok(frPrivacy.includes("pseudonymisées"));
+  assert.ok(frPrivacy.includes("Netlify Blobs"));
+});
+
+test("F9: resolves runtime deploy context via Netlify.env and process.env and fails closed on conflict", () => {
+  const fakeRuntimeEnv = (val) => ({ get: (k) => (k === "CONTEXT" ? val : undefined) });
+
+  assert.deepEqual(resolveDeployContext({ CONTEXT: "deploy-preview" }, fakeRuntimeEnv("deploy-preview")), {
+    ok: true, deployContext: "deploy-preview", source: "both-agree",
+  });
+  assert.deepEqual(resolveDeployContext({}, fakeRuntimeEnv("deploy-preview")), {
+    ok: true, deployContext: "deploy-preview", source: "netlify-env",
+  });
+  assert.deepEqual(resolveDeployContext({ CONTEXT: "production" }, fakeRuntimeEnv("deploy-preview")), {
+    ok: false, reason: "deploy-context-conflict", deployContext: "conflict", source: "conflict",
+  });
+
+  // Production mode blocked when Netlify.env reports deploy-preview even if process.env claims production
+  const res = resolvePolicyConfig(validProductionEnv(), { runtimeEnv: fakeRuntimeEnv("deploy-preview") });
+  assert.deepEqual(res, { ok: false, reason: "deploy-context-conflict" });
 });

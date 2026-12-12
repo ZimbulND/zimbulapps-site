@@ -6,6 +6,7 @@ import { createSmtpTransport } from "./lib/smtp-transport.mjs";
 export default {
   async formSubmitted(event) {
     await handleContactAcknowledgment(event, {
+      runtimeEnv: globalThis.Netlify?.env ?? null,
       getStore: () => createNetlifyBlobStore(),
       createTransport: (smtpConfig) => createSmtpTransport(smtpConfig),
     });

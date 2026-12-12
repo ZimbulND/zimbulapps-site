@@ -81,7 +81,8 @@
         <p>Stripe processes payment information under Stripe’s own privacy practices. Zimbul Apps can see merchant and payment information Stripe makes available to us as the seller (for example, that a purchase completed and related customer email if provided at checkout).</p>
 
         <h2>6. Website Forms</h2>
-        <p>The public Zimbul Apps website is hosted by Netlify. The contact form may collect name, company, email, phone, and message. Netlify processes the submission. We use that information to respond to you. Optional business qualification fields may also include industry, number of locations, employee-count range and primary business priority. We use these details to prepare our response and tailor the requested consultation.</p>
+        <p>The public Zimbul Apps website is hosted by Netlify. The contact form collects your name, email address, optional company name, and message. Netlify processes the submission. We use that information to respond to you. Optional business qualification fields may also include industry, number of locations, employee-count range and primary business priority. We use these details to prepare our response and tailor the requested consultation.</p>
+        <p>When automated contact acknowledgments are enabled, we send a fixed confirmation email (without repeating your message text) to the email address you submitted through our configured SMTP email provider. To prevent duplicate messages and automated abuse, our serverless function stores pseudonymous SHA-256 hash records (derived from the email address and submission fingerprint, which remain pseudonymous rather than anonymous), timestamps, and counters in Netlify Blobs. Raw email addresses and message contents are not written to those anti-abuse records or diagnostic logs.</p>
         <p>The Job Profit Workbook download request form collects your name and email before showing the Windows download page. Netlify processes and stores these submissions for us. We use them to record download requests and provide trial support. Submitting this form does not activate or start the seven-day trial. Activation takes place in the installed Windows app. An optional, unchecked box lets you opt in to product news and offers. You can withdraw that marketing consent by contacting contact@zimbulapps.com.</p>
         <p>The public website source we maintain does not include analytics or tracking scripts. Hosting providers may still keep ordinary access logs.</p>
 
@@ -91,13 +92,14 @@
         <ul>
             <li><strong>Cloudflare</strong> — licensing infrastructure (trial, paid status, checkout start)</li>
             <li><strong>Stripe</strong> — payment processing</li>
-            <li><strong>Netlify</strong> — website hosting and website-form processing</li>
+            <li><strong>Netlify</strong> — website hosting, website-form processing, serverless functions, and Blobs storage for pseudonymous anti-abuse records</li>
+            <li><strong>Configured SMTP email provider</strong> — outbound delivery of automated contact acknowledgment emails when enabled</li>
         </ul>
-        <p>These providers support licensing, payment, and the public website. They do not receive your workbook, job, or customer contents from the application.</p>
+        <p>These providers support licensing, payment, email delivery, and the public website. They do not receive your workbook, job, or customer contents from the application.</p>
 
         <h2>8. Data Retention</h2>
         <p>We keep licensing and purchase-related records as needed to provide the product, confirm a purchase, and handle support requests.</p>
-        <p>We have not published a fixed deletion schedule. For website inquiries and professional services, retention arrangements must reflect the purpose of collection and applicable obligations. You may contact us to request access, correction or deletion of your information; we will review requests subject to applicable requirements.</p>
+        <p>We have not published a fixed deletion schedule for general inquiries. For website inquiries and professional services, retention arrangements must reflect the purpose of collection and applicable obligations. Pseudonymous SHA-256 anti-abuse and deduplication records for contact acknowledgments expire logically after their active protection windows (24 hours to 7 days) and are physically deleted during operator-approved maintenance (a fixed retention schedule is pending owner approval prior to production activation). You may contact us to request access, correction or deletion of your information; we will review requests subject to applicable requirements.</p>
         <p>Workbook files on your computer remain until you delete them, uninstall in a way that removes them, or the computer is reset or replaced.</p>
 
         <h2>9. Security</h2>
