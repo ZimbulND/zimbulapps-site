@@ -115,8 +115,9 @@
                 <p>Request a free 30-minute discovery consultation, ask about our products, or explore a potential partnership.</p>
                 <a class="email-link" href="mailto:contact@zimbulapps.com">contact@zimbulapps.com</a>
             </div>
-            <form name="contact" action="/thank-you/" method="POST" data-netlify="true" class="contact-form">
+            <form name="contact" action="/thank-you/" method="POST" data-netlify="true" netlify-honeypot="bot-field" class="contact-form">
                 <input type="hidden" name="form-name" value="contact">
+                <p hidden><label>Do not fill this out if you are human: <input name="bot-field"></label></p>
                 <div class="field-row"><label>Name<input type="text" name="name" autocomplete="name" required></label><label>Email<input type="email" name="email" autocomplete="email" required></label></div>
                 <label>Company (optional)<input type="text" name="company" autocomplete="organization"></label>
                 <fieldset><legend>Business context (optional)</legend><label>Industry<input name="industry" maxlength="100"></label><label>Number of locations<select name="locations"><option value="">Not specified</option><option>1</option><option>2–5</option><option>6–15</option><option>16–30</option><option>31+</option></select></label><label>Employees<select name="employees"><option value="">Not specified</option><option>1–19</option><option>20–49</option><option>50–249</option><option>250+</option></select></label><label>Primary priority<select name="priority"><option value="">Not specified</option><option>Operational performance</option><option>Automation</option><option>AI governance</option><option>Other</option></select></label></fieldset><label>Message<textarea name="message" rows="5" required></textarea></label>
