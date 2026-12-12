@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /
+Disallow: /thank-you/
+Disallow: /fr/thank-you/
+Disallow: /job-profit-workbook/app-sandbox/
+Disallow: /job-profit-workbook/download/
+Disallow: /job-profit-workbook/trial/
+
+Sitemap: https://zimbulapps.com/sitemap.xml
